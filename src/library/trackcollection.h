@@ -153,6 +153,7 @@ class TrackCollection : public QObject,
     FRIEND_TEST(TrackDAOTest, detectMovedTracks);
     FRIEND_TEST(TrackDAOTest, detectMovedTracksUsesEachAddedTrackOnlyOnce);
     FRIEND_TEST(TrackDAOTest, audioDigestHelpers);
+    friend class TrackDAOAudioDigestTest;
     FRIEND_TEST(TrackDAOTest, bpmLockPreservedForTrackWithoutBeats);
     FRIEND_TEST(TrackDAOTest, markTrackLocationsAsVerifiedRecoversPresentFilesOnly);
     TrackId addTrack(

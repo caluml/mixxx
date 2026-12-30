@@ -9,8 +9,10 @@
 #include "library/scanner/scannertask.h"
 #include "library/scanner/scannerutil.h"
 #include "moc_libraryscanner.cpp"
+#include "sources/audiodigest.h"
 #include "sources/soundsourceproxy.h"
 #include "track/track.h"
+#include "util/cmdlineargs.h"
 #include "util/db/dbconnectionpooled.h"
 #include "util/db/dbconnectionpooler.h"
 #include "util/db/fwdsqlquery.h"
@@ -339,6 +341,14 @@ void LibraryScanner::cleanUpScan() {
     // might leave half of your library as unverified. Don't want to mark those
     // tracks/dirs as deleted in that case) :)
 
+    const bool enableAudioHashing = CmdlineArgs::Instance().getEnableAudioHashing();
+    if (enableAudioHashing) {
+        computeAudioDigestsOfAddedTracks();
+        if (m_scannerGlobal->shouldCancel()) {
+            return;
+        }
+    }
+
     // Start a transaction for all the library hashing (moved file
     // detection) stuff.
     QSqlDatabase dbConnection = mixxx::DbConnectionPooled(m_pDbConnectionPool);
@@ -384,11 +394,19 @@ void LibraryScanner::cleanUpScan() {
     // and if so, do some magic to update all our tables.
     kLogger.debug() << "Detecting moved files";
     {
+        QStringList unavailableRootDirs;
+        for (const mixxx::FileInfo& rootDir : std::as_const(m_libraryRootDirs)) {
+            if (!rootDir.exists() || !rootDir.isDir()) {
+                unavailableRootDirs.append(rootDir.location());
+            }
+        }
         QList<RelocatedTrack> relocatedTracks;
         if (!m_trackDao.detectMovedTracks(
-                &relocatedTracks,
-                m_scannerGlobal->addedTracks(),
-                m_scannerGlobal->shouldCancelPointer())) {
+                    &relocatedTracks,
+                    m_scannerGlobal->addedTracks(),
+                    m_scannerGlobal->shouldCancelPointer(),
+                    enableAudioHashing,
+                    unavailableRootDirs)) {
             kLogger.info()
                     << "Detecting moved files has been canceled or aborted";
             return;
@@ -421,6 +439,47 @@ void LibraryScanner::cleanUpScan() {
         emit tracksChanged(coverArtTracksChanged);
     }
 }
+
+// > AI-generated code — start. Written by an AI agent (Claude); review before reuse.
+void LibraryScanner::computeAudioDigestsOfAddedTracks() {
+    // Not inside the long transaction of cleanUpScan(): hashing many files
+    // would block all other database writers for minutes.
+    constexpr int kBatchSize = 100;
+    const auto locations = m_trackDao.getTrackLocationsWithoutAudioDigest(
+            m_scannerGlobal->addedTracks(), mixxx::kAudioDigestVersion);
+    if (locations.isEmpty()) {
+        return;
+    }
+    kLogger.info() << "Computing audio digests of" << locations.size() << "added tracks";
+    PerformanceTimer timer;
+    timer.start();
+    QSqlDatabase dbConnection = mixxx::DbConnectionPooled(m_pDbConnectionPool);
+    int computed = 0;
+    for (qsizetype batchBegin = 0; batchBegin < locations.size(); batchBegin += kBatchSize) {
+        ScopedTransaction transaction(dbConnection);
+        const qsizetype batchEnd = std::min(batchBegin + kBatchSize, locations.size());
+        for (qsizetype i = batchBegin; i < batchEnd; ++i) {
+            if (m_scannerGlobal->shouldCancel()) {
+                transaction.commit();
+                return;
+            }
+            const auto& location = locations[i];
+            emit progressHashing(location.location);
+            const auto digest = mixxx::computeAudioDigest(location.location);
+            if (m_trackDao.setAudioDigest(location.locationId,
+                        digest.value_or(QByteArray()),
+                        mixxx::kAudioDigestVersion)) {
+                ++computed;
+            } else {
+                kLogger.warning() << "Failed to store the audio digest of" << location.location;
+            }
+        }
+        transaction.commit();
+    }
+    kLogger.info() << "Computed audio digests of" << computed << "added tracks in"
+                   << timer.elapsed().formatMillisWithUnit();
+}
+// > AI-generated code — end.
 
 // is called when all tasks of the second stage are done (threads are finished)
 void LibraryScanner::slotFinishUnhashedScan() {

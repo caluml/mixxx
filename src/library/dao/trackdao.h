@@ -78,7 +78,9 @@ class TrackDAO : public QObject, public virtual DAO, public virtual GlobalTrackC
     bool detectMovedTracks(
             QList<RelocatedTrack>* pRelocatedTracks,
             const QStringList& addedTracks,
-            volatile const bool* pCancel) const;
+            volatile const bool* pCancel,
+            bool matchByAudioDigest = false,
+            const QStringList& unavailableRootDirs = {}) const;
 
     // Only used by friend class TrackCollection, but public for testing!
     bool saveTrack(Track* pTrack) const;
@@ -112,6 +114,9 @@ class TrackDAO : public QObject, public virtual DAO, public virtual GlobalTrackC
     QList<TrackLocationWithoutAudioDigest> getTrackLocationsWithoutAudioDigest(
             int version,
             int limit) const;
+    QList<TrackLocationWithoutAudioDigest> getTrackLocationsWithoutAudioDigest(
+            const QStringList& locations,
+            int version) const;
     // > AI-generated text — end.
 
     /// Update the play counter properties according to the corresponding
@@ -186,6 +191,13 @@ class TrackDAO : public QObject, public virtual DAO, public virtual GlobalTrackC
             DbId newTrackLocationId,
             const QString& newTrackLocation,
             QList<RelocatedTrack>* pRelocatedTracks) const;
+    bool relocateMissingTracksByAudioDigest(
+            QList<RelocatedTrack>* pRelocatedTracks,
+            const QStringList& addedTracks,
+            const QStringList& unavailableRootDirs,
+            QSet<DbId>* pUsedAddedTrackLocationIds,
+            volatile const bool* pCancel) const;
+    void logAddedTracksWithDuplicateAudio(const QStringList& addedTracks) const;
 
     QList<TrackId> resolveTrackIds(
             const QStringList& pathList,

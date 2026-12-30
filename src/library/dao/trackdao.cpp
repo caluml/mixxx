@@ -5,6 +5,8 @@
 #include <QFileInfo>
 #include <QThread>
 #include <QtDebug>
+#include <algorithm>
+#include <vector>
 
 #ifdef __SQLITE3__
 #include <sqlite3.h>
@@ -20,6 +22,7 @@
 #include "library/library_prefs.h"
 #include "library/queryutil.h"
 #include "moc_trackdao.cpp"
+#include "sources/audiodigest.h"
 #include "sources/soundsourceproxy.h"
 #include "track/beats.h"
 #include "track/globaltrackcache.h"
@@ -1898,9 +1901,11 @@ int matchStringSuffix(const QString& str1, const QString& str2) {
 // existing metadata that you have in your DB (like cue points, etc.).
 // Returns false if canceled.
 bool TrackDAO::detectMovedTracks(
-        QList<RelocatedTrack> *pRelocatedTracks,
+        QList<RelocatedTrack>* pRelocatedTracks,
         const QStringList& addedTracks,
-        volatile const bool* pCancel) const {
+        volatile const bool* pCancel,
+        bool matchByAudioDigest,
+        const QStringList& unavailableRootDirs) const {
     // This function should not start a transaction on it's own!
     // When it's called from libraryscanner.cpp, there already is a transaction
     // started!
@@ -1911,6 +1916,19 @@ bool TrackDAO::detectMovedTracks(
         // edited metadata, which we have to preserve
         // TODO(xxx) resolve old duplicates
         return true;
+    }
+
+    // Reusing one of these would delete the library row of the track that
+    // has just been relocated to it.
+    QSet<DbId> usedNewTrackLocationIds;
+
+    if (matchByAudioDigest &&
+            !relocateMissingTracksByAudioDigest(pRelocatedTracks,
+                    addedTracks,
+                    unavailableRootDirs,
+                    &usedNewTrackLocationIds,
+                    pCancel)) {
+        return false;
     }
 
     // Query possible successors
@@ -1950,10 +1968,6 @@ bool TrackDAO::detectMovedTracks(
     const int oldLocationColumn = oldTrackQueryRecord.indexOf(LIBRARYTABLE_LOCATION);
     const int filenameColumn = oldTrackQueryRecord.indexOf(TRACKLOCATIONSTABLE_FILENAME);
     const int durationColumn = oldTrackQueryRecord.indexOf(LIBRARYTABLE_DURATION);
-
-    // Reusing one of these would delete the library row of the track that
-    // has just been relocated to it.
-    QSet<DbId> usedNewTrackLocationIds;
 
     // For each track that's been "deleted" on disk...
     while (oldTrackQuery.next()) {
@@ -2044,6 +2058,9 @@ bool TrackDAO::detectMovedTracks(
             usedNewTrackLocationIds.insert(newTrackLocationId);
         }
     }
+    if (matchByAudioDigest) {
+        logAddedTracksWithDuplicateAudio(addedTracks);
+    }
     return true;
 }
 
@@ -2116,6 +2133,15 @@ bool TrackDAO::relocateMissingTrack(
         }
     }
 
+    kLogger.info()
+            << "Updated database: track"
+            << relocatedTrack.updatedTrackRef().getId()
+            << "now has the location"
+            << newTrackLocation
+            << "and the library row"
+            << relocatedTrack.deletedTrackId()
+            << "of the added track has been deleted";
+
     if (pRelocatedTracks) {
         pRelocatedTracks->append(std::move(relocatedTrack));
     }
@@ -2123,6 +2149,182 @@ bool TrackDAO::relocateMissingTrack(
 }
 
 // > AI-generated code — start. Written by an AI agent (Claude); review before reuse.
+
+namespace {
+
+bool isInAnyDirectory(const QString& location, const QStringList& directories) {
+    for (const auto& directory : directories) {
+        if (location.startsWith(directory.endsWith(QChar('/'))
+                            ? directory
+                            : directory + QChar('/'))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool TrackDAO::relocateMissingTracksByAudioDigest(
+        QList<RelocatedTrack>* pRelocatedTracks,
+        const QStringList& addedTracks,
+        const QStringList& unavailableRootDirs,
+        QSet<DbId>* pUsedAddedTrackLocationIds,
+        volatile const bool* pCancel) const {
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+            "SELECT missing_lib.id, missing_loc.id, missing_loc.location, "
+            "added_lib.id, added_loc.id, added_loc.location "
+            "FROM track_locations AS missing_loc "
+            "INNER JOIN library AS missing_lib "
+            "ON missing_lib.location=missing_loc.id "
+            "INNER JOIN track_locations AS added_loc "
+            "ON added_loc.audio_digest=missing_loc.audio_digest "
+            "AND added_loc.audio_digest_version=missing_loc.audio_digest_version "
+            "INNER JOIN library AS added_lib "
+            "ON added_lib.location=added_loc.id "
+            "WHERE missing_loc.fs_deleted=1 AND added_loc.fs_deleted=0 "
+            "AND missing_loc.audio_digest_version=:version "
+            "AND added_loc.location IN (%1)")
+                    .arg(SqlStringFormatter::formatList(m_database, addedTracks)));
+    query.bindValue(":version", mixxx::kAudioDigestVersion);
+    if (!query.exec()) {
+        LOG_FAILED_QUERY(query);
+        DEBUG_ASSERT(!"Failed query");
+        return true;
+    }
+
+    struct Candidate {
+        TrackId missingTrackId;
+        DbId missingTrackLocationId;
+        QString missingTrackLocation;
+        TrackId addedTrackId;
+        DbId addedTrackLocationId;
+        QString addedTrackLocation;
+        int suffixMatch;
+    };
+    std::vector<Candidate> candidates;
+    QSet<TrackId> unavailableMissingTrackIds;
+    while (query.next()) {
+        Candidate candidate{
+                TrackId(query.value(0)),
+                DbId(query.value(1)),
+                query.value(2).toString(),
+                TrackId(query.value(3)),
+                DbId(query.value(4)),
+                query.value(5).toString(),
+                0};
+        if (isInAnyDirectory(candidate.missingTrackLocation, unavailableRootDirs)) {
+            if (!unavailableMissingTrackIds.contains(candidate.missingTrackId)) {
+                unavailableMissingTrackIds.insert(candidate.missingTrackId);
+                kLogger.info()
+                        << "Not relocating missing track location"
+                        << candidate.missingTrackLocation
+                        << "by audio digest, its library directory is unavailable";
+            }
+            continue;
+        }
+        candidate.suffixMatch = matchStringSuffix(
+                candidate.missingTrackLocation, candidate.addedTrackLocation);
+        candidates.push_back(std::move(candidate));
+    }
+    std::sort(candidates.begin(),
+            candidates.end(),
+            [](const Candidate& lhs, const Candidate& rhs) {
+                if (lhs.suffixMatch != rhs.suffixMatch) {
+                    return lhs.suffixMatch > rhs.suffixMatch;
+                }
+                if (lhs.missingTrackId != rhs.missingTrackId) {
+                    return lhs.missingTrackId < rhs.missingTrackId;
+                }
+                return lhs.addedTrackLocationId < rhs.addedTrackLocationId;
+            });
+
+    kLogger.info()
+            << "Found"
+            << candidates.size()
+            << "pair(s) of missing and added track locations with the same audio digest";
+
+    QSet<TrackId> relocatedMissingTrackIds;
+    for (const auto& candidate : candidates) {
+        if (*pCancel) {
+            return false;
+        }
+        if (relocatedMissingTrackIds.contains(candidate.missingTrackId)) {
+            kLogger.info()
+                    << "Not relocating missing track location"
+                    << candidate.missingTrackLocation
+                    << "to"
+                    << candidate.addedTrackLocation
+                    << "by audio digest, it has already been relocated";
+            continue;
+        }
+        if (pUsedAddedTrackLocationIds->contains(candidate.addedTrackLocationId)) {
+            kLogger.info()
+                    << "Not relocating missing track location"
+                    << candidate.missingTrackLocation
+                    << "to"
+                    << candidate.addedTrackLocation
+                    << "by audio digest, that location has already been used";
+            continue;
+        }
+        kLogger.info()
+                << "Found moved track location by audio digest:"
+                << candidate.missingTrackLocation
+                << "->"
+                << candidate.addedTrackLocation;
+        if (relocateMissingTrack(candidate.missingTrackId,
+                    candidate.missingTrackLocationId,
+                    candidate.missingTrackLocation,
+                    candidate.addedTrackId,
+                    candidate.addedTrackLocationId,
+                    candidate.addedTrackLocation,
+                    pRelocatedTracks)) {
+            relocatedMissingTrackIds.insert(candidate.missingTrackId);
+            pUsedAddedTrackLocationIds->insert(candidate.addedTrackLocationId);
+        }
+    }
+    return true;
+}
+
+void TrackDAO::logAddedTracksWithDuplicateAudio(const QStringList& addedTracks) const {
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+            "SELECT added_loc.location, other_loc.location, added_loc.audio_digest "
+            "FROM track_locations AS added_loc "
+            "INNER JOIN track_locations AS other_loc "
+            "ON other_loc.audio_digest=added_loc.audio_digest "
+            "AND other_loc.audio_digest_version=added_loc.audio_digest_version "
+            "AND other_loc.id<>added_loc.id "
+            "INNER JOIN library ON library.location=other_loc.id "
+            "WHERE added_loc.fs_deleted=0 AND other_loc.fs_deleted=0 "
+            "AND added_loc.location IN (%1)")
+                    .arg(SqlStringFormatter::formatList(m_database, addedTracks)));
+    if (!query.exec()) {
+        LOG_FAILED_QUERY(query);
+        DEBUG_ASSERT(!"Failed query");
+        return;
+    }
+    QSet<std::pair<QString, QString>> loggedPairs;
+    while (query.next()) {
+        const QString addedLocation = query.value(0).toString();
+        const QString otherLocation = query.value(1).toString();
+        auto pair = addedLocation < otherLocation
+                ? std::pair(addedLocation, otherLocation)
+                : std::pair(otherLocation, addedLocation);
+        if (loggedPairs.contains(pair)) {
+            continue;
+        }
+        loggedPairs.insert(std::move(pair));
+        kLogger.info().noquote()
+                << "Found duplicate with the same audio digest"
+                << query.value(2).toByteArray().toHex()
+                << "for"
+                << addedLocation
+                << "and"
+                << otherLocation;
+    }
+}
 
 bool TrackDAO::setAudioDigest(
         DbId locationId,
@@ -2206,6 +2408,36 @@ TrackDAO::getTrackLocationsWithoutAudioDigest(int version, int limit) const {
                 query.value(1).toString()});
     }
     return locations;
+}
+
+QList<TrackDAO::TrackLocationWithoutAudioDigest>
+TrackDAO::getTrackLocationsWithoutAudioDigest(
+        const QStringList& locations, int version) const {
+    if (locations.isEmpty()) {
+        return {};
+    }
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+            "SELECT track_locations.id, track_locations.location "
+            "FROM track_locations "
+            "INNER JOIN library ON library.location=track_locations.id "
+            "WHERE fs_deleted=0 AND (audio_digest_version IS NULL "
+            "OR audio_digest_version<:version) "
+            "AND track_locations.location IN (%1) "
+            "ORDER BY track_locations.id")
+                    .arg(SqlStringFormatter::formatList(m_database, locations)));
+    query.bindValue(":version", version);
+    if (!query.exec()) {
+        LOG_FAILED_QUERY(query);
+        return {};
+    }
+    QList<TrackLocationWithoutAudioDigest> result;
+    while (query.next()) {
+        result.append(TrackLocationWithoutAudioDigest{
+                DbId(query.value(0)),
+                query.value(1).toString()});
+    }
+    return result;
 }
 
 // > AI-generated code — end.

@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include "database/mixxxdb.h"
+#include "sources/audiodigest.h"
 #include "test/librarytest.h"
 #include "track/globaltrackcache.h"
 #include "track/track.h"
@@ -209,6 +210,216 @@ TEST_F(TrackDAOTest, audioDigestHelpers) {
 
     EXPECT_FALSE(trackDAO.setAudioDigest(DbId(QVariant(9999)), digest, kVersion));
     EXPECT_FALSE(trackDAO.getAudioDigest(DbId(QVariant(9999))));
+}
+
+class TrackDAOAudioDigestTest : public TrackDAOTest {
+  protected:
+    static constexpr const char* kDigestA = "0123456789abcdef0123456789abcdef";
+
+    TrackDAOAudioDigestTest() {
+        EXPECT_TRUE(MixxxDb::initDatabaseSchema(
+                dbConnection(), MixxxDb::kAudioDigestSchemaVersion));
+    }
+
+    TrackDAO& trackDAO() const {
+        return internalCollection()->getTrackDAO();
+    }
+
+    static QString location(const QString& relativePath) {
+        return mixxx::FileInfo(QDir::tempPath() +
+                QStringLiteral("/audio_digest_relink/") + relativePath)
+                .location();
+    }
+
+    TrackId addTrack(const QString& relativePath,
+            double duration,
+            const char* digestHex = nullptr,
+            int digestVersion = mixxx::kAudioDigestVersion) {
+        TrackPointer pTrack = Track::newTemporary(
+                mixxx::FileAccess(mixxx::FileInfo(location(relativePath))));
+        pTrack->setDuration(duration);
+        const TrackId trackId = internalCollection()->addTrack(pTrack, false);
+        EXPECT_TRUE(trackId.isValid());
+        if (digestHex) {
+            QSqlQuery query(dbConnection());
+            query.prepare(
+                    "UPDATE track_locations SET audio_digest=:digest, "
+                    "audio_digest_version=:version WHERE location=:location");
+            query.bindValue(":digest", QByteArray::fromHex(digestHex));
+            query.bindValue(":version", digestVersion);
+            query.bindValue(":location", location(relativePath));
+            EXPECT_TRUE(query.exec());
+            EXPECT_EQ(1, query.numRowsAffected());
+        }
+        return trackId;
+    }
+
+    void markMissing(const QString& relativePath) {
+        QSqlQuery query(dbConnection());
+        query.prepare("UPDATE track_locations SET fs_deleted=1 WHERE location=:location");
+        query.bindValue(":location", location(relativePath));
+        EXPECT_TRUE(query.exec());
+        EXPECT_EQ(1, query.numRowsAffected());
+    }
+
+    QList<RelocatedTrack> detectMovedTracks(const QStringList& addedRelativePaths,
+            bool matchByAudioDigest = true,
+            const QStringList& unavailableRelativeDirs = {}) {
+        QStringList addedTracks;
+        for (const auto& relativePath : addedRelativePaths) {
+            addedTracks.append(location(relativePath));
+        }
+        QStringList unavailableRootDirs;
+        for (const auto& relativePath : unavailableRelativeDirs) {
+            unavailableRootDirs.append(location(relativePath));
+        }
+        QList<RelocatedTrack> relocatedTracks;
+        bool cancel = false;
+        EXPECT_TRUE(trackDAO().detectMovedTracks(&relocatedTracks,
+                addedTracks,
+                &cancel,
+                matchByAudioDigest,
+                unavailableRootDirs));
+        return relocatedTracks;
+    }
+
+    bool hasLibraryRow(TrackId trackId) {
+        QSqlQuery query(dbConnection());
+        query.prepare("SELECT COUNT(*) FROM library WHERE id=:id");
+        query.bindValue(":id", trackId.toVariant());
+        EXPECT_TRUE(query.exec() && query.next());
+        return query.value(0).toInt() == 1;
+    }
+
+    bool isMissing(TrackId trackId) {
+        QSqlQuery query(dbConnection());
+        query.prepare(
+                "SELECT fs_deleted FROM track_locations "
+                "INNER JOIN library ON library.location=track_locations.id "
+                "WHERE library.id=:id");
+        query.bindValue(":id", trackId.toVariant());
+        EXPECT_TRUE(query.exec() && query.next());
+        return query.value(0).toInt() == 1;
+    }
+};
+
+TEST_F(TrackDAOAudioDigestTest, renamedMovedAndRetaggedFileIsRelocated) {
+    const TrackId missingId = addTrack("old/Album/01.mp3", 100, kDigestA);
+    markMissing("old/Album/01.mp3");
+    const TrackId addedId = addTrack("new/Artist - Title.mp3", 100, kDigestA);
+
+    const auto relocatedTracks = detectMovedTracks({"new/Artist - Title.mp3"});
+
+    ASSERT_EQ(1, relocatedTracks.size());
+    EXPECT_EQ(missingId, relocatedTracks.first().updatedTrackRef().getId());
+    EXPECT_EQ(addedId, relocatedTracks.first().deletedTrackId());
+    EXPECT_EQ(location("new/Artist - Title.mp3"), trackDAO().getTrackLocation(missingId));
+    EXPECT_FALSE(isMissing(missingId));
+    EXPECT_FALSE(hasLibraryRow(addedId));
+}
+
+TEST_F(TrackDAOAudioDigestTest, duplicateOfPresentTrackIsNotRelocated) {
+    const TrackId presentId = addTrack("a/x.mp3", 100, kDigestA);
+    const TrackId addedId = addTrack("b/y.mp3", 100, kDigestA);
+
+    EXPECT_TRUE(detectMovedTracks({"b/y.mp3"}).isEmpty());
+    EXPECT_TRUE(hasLibraryRow(presentId));
+    EXPECT_TRUE(hasLibraryRow(addedId));
+}
+
+TEST_F(TrackDAOAudioDigestTest, missingTrackWithoutDigestFallsBackToFileName) {
+    const TrackId missingId = addTrack("old/t.mp3", 100);
+    markMissing("old/t.mp3");
+    addTrack("new/t.mp3", 100.3, kDigestA);
+
+    const auto relocatedTracks = detectMovedTracks({"new/t.mp3"});
+
+    ASSERT_EQ(1, relocatedTracks.size());
+    EXPECT_EQ(location("new/t.mp3"), trackDAO().getTrackLocation(missingId));
+}
+
+TEST_F(TrackDAOAudioDigestTest, longestPathSuffixMatchWins) {
+    const TrackId missingIdA = addTrack("old/Album A/01 Intro.mp3", 100, kDigestA);
+    const TrackId missingIdB = addTrack("old/Album B/01 Intro.mp3", 100, kDigestA);
+    markMissing("old/Album A/01 Intro.mp3");
+    markMissing("old/Album B/01 Intro.mp3");
+    addTrack("new/Album B/01 Intro.mp3", 100, kDigestA);
+
+    const auto relocatedTracks = detectMovedTracks({"new/Album B/01 Intro.mp3"});
+
+    ASSERT_EQ(1, relocatedTracks.size());
+    EXPECT_EQ(missingIdB, relocatedTracks.first().updatedTrackRef().getId());
+    EXPECT_TRUE(hasLibraryRow(missingIdA));
+    EXPECT_TRUE(isMissing(missingIdA));
+}
+
+TEST_F(TrackDAOAudioDigestTest, lowestTrackIdWinsOnEqualPathSuffixMatch) {
+    const TrackId missingId1 = addTrack("old1/a.mp3", 100, kDigestA);
+    const TrackId missingId2 = addTrack("old2/a.mp3", 100, kDigestA);
+    ASSERT_LT(missingId1, missingId2);
+    markMissing("old1/a.mp3");
+    markMissing("old2/a.mp3");
+    addTrack("new/b.mp3", 100, kDigestA);
+
+    const auto relocatedTracks = detectMovedTracks({"new/b.mp3"});
+
+    ASSERT_EQ(1, relocatedTracks.size());
+    EXPECT_EQ(missingId1, relocatedTracks.first().updatedTrackRef().getId());
+    EXPECT_TRUE(isMissing(missingId2));
+}
+
+TEST_F(TrackDAOAudioDigestTest, twoCopiesMovedArePairedByPath) {
+    const TrackId missingIdX = addTrack("old/x/t.mp3", 100, kDigestA);
+    const TrackId missingIdY = addTrack("old/y/t.mp3", 100, kDigestA);
+    markMissing("old/x/t.mp3");
+    markMissing("old/y/t.mp3");
+    addTrack("new/y/t.mp3", 100, kDigestA);
+    addTrack("new/x/t.mp3", 100, kDigestA);
+
+    EXPECT_EQ(2, detectMovedTracks({"new/y/t.mp3", "new/x/t.mp3"}).size());
+    EXPECT_EQ(location("new/x/t.mp3"), trackDAO().getTrackLocation(missingIdX));
+    EXPECT_EQ(location("new/y/t.mp3"), trackDAO().getTrackLocation(missingIdY));
+}
+
+TEST_F(TrackDAOAudioDigestTest, fileUsedByDigestMatchIsNotTakenOverByFileNameMatch) {
+    const TrackId missingIdA = addTrack("old/x/t.mp3", 100, kDigestA);
+    const TrackId missingIdB = addTrack("old/y/t.mp3", 100);
+    markMissing("old/x/t.mp3");
+    markMissing("old/y/t.mp3");
+    addTrack("new/z/t.mp3", 100, kDigestA);
+
+    const auto relocatedTracks = detectMovedTracks({"new/z/t.mp3"});
+
+    ASSERT_EQ(1, relocatedTracks.size());
+    EXPECT_EQ(missingIdA, relocatedTracks.first().updatedTrackRef().getId());
+    EXPECT_EQ(location("new/z/t.mp3"), trackDAO().getTrackLocation(missingIdA));
+    EXPECT_TRUE(hasLibraryRow(missingIdB));
+    EXPECT_TRUE(isMissing(missingIdB));
+}
+
+TEST_F(TrackDAOAudioDigestTest, otherDigestVersionIsNotRelocated) {
+    addTrack("old/a.mp3", 100, kDigestA, mixxx::kAudioDigestVersion + 1);
+    markMissing("old/a.mp3");
+    addTrack("new/b.mp3", 100, kDigestA);
+
+    EXPECT_TRUE(detectMovedTracks({"new/b.mp3"}).isEmpty());
+}
+
+TEST_F(TrackDAOAudioDigestTest, trackInUnavailableLibraryDirectoryIsNotRelocated) {
+    const TrackId missingId = addTrack("usb/a.mp3", 100, kDigestA);
+    markMissing("usb/a.mp3");
+    addTrack("music/b.mp3", 100, kDigestA);
+
+    EXPECT_TRUE(detectMovedTracks({"music/b.mp3"}, true, {"usb"}).isEmpty());
+    EXPECT_TRUE(isMissing(missingId));
+}
+
+TEST_F(TrackDAOAudioDigestTest, noDigestMatchingWithoutAudioHashing) {
+    addTrack("old/a.mp3", 100, kDigestA);
+    markMissing("old/a.mp3");
+    addTrack("new/b.mp3", 100, kDigestA);
+
+    EXPECT_TRUE(detectMovedTracks({"new/b.mp3"}, false).isEmpty());
 }
 // > AI-generated code — end.
 

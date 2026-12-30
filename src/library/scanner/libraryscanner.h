@@ -100,6 +100,7 @@ class LibraryScanner : public QThread {
     bool changeScannerState(LibraryScanner::ScannerState newState);
 
     void cleanUpScan();
+    void computeAudioDigestsOfAddedTracks();
 
     mixxx::DbConnectionPoolPtr m_pDbConnectionPool;
 
