@@ -58,6 +58,79 @@ TEST_F(TrackDAOTest, detectMovedTracks) {
     EXPECT_THAT(trackLocations, UnorderedElementsAre(newFile.location(), otherFile.location()));
 }
 
+TEST_F(TrackDAOTest, detectMovedTracksUsesEachAddedTrackOnlyOnce) {
+    TrackDAO& trackDAO = internalCollection()->getTrackDAO();
+
+    const QString filename = QStringLiteral("01 Intro.mp3");
+
+    const mixxx::FileInfo missingFileA(
+            QDir(QDir::tempPath() + QStringLiteral("/old/Album A")), filename);
+    const mixxx::FileInfo missingFileB(
+            QDir(QDir::tempPath() + QStringLiteral("/old/Album B")), filename);
+    const mixxx::FileInfo addedFile(
+            QDir(QDir::tempPath() + QStringLiteral("/new/Album A")), filename);
+
+    TrackPointer pMissingTrackA = Track::newTemporary(mixxx::FileAccess(missingFileA));
+    TrackPointer pMissingTrackB = Track::newTemporary(mixxx::FileAccess(missingFileB));
+    TrackPointer pAddedTrack = Track::newTemporary(mixxx::FileAccess(addedFile));
+
+    // Within the 1 second tolerance
+    pMissingTrackA->setDuration(95);
+    pMissingTrackB->setDuration(95.4);
+    pAddedTrack->setDuration(95.2);
+
+    const TrackId missingIdA = internalCollection()->addTrack(pMissingTrackA, false);
+    const TrackId missingIdB = internalCollection()->addTrack(pMissingTrackB, false);
+    const TrackId addedId = internalCollection()->addTrack(pAddedTrack, false);
+    ASSERT_TRUE(missingIdA.isValid());
+    ASSERT_TRUE(missingIdB.isValid());
+    ASSERT_TRUE(addedId.isValid());
+
+    QSqlQuery query(dbConnection());
+    ASSERT_TRUE(query.prepare(
+            "UPDATE track_locations SET fs_deleted=1 WHERE location=:location"));
+    query.bindValue(":location", missingFileA.location());
+    ASSERT_TRUE(query.exec());
+    query.bindValue(":location", missingFileB.location());
+    ASSERT_TRUE(query.exec());
+
+    QList<RelocatedTrack> relocatedTracks;
+    const QStringList addedTracks(addedFile.location());
+    bool cancel = false;
+    ASSERT_TRUE(trackDAO.detectMovedTracks(&relocatedTracks, addedTracks, &cancel));
+
+    ASSERT_EQ(1, relocatedTracks.size());
+    const TrackId relocatedId = relocatedTracks.first().updatedTrackRef().getId();
+    EXPECT_THAT(relocatedId, ::testing::AnyOf(missingIdA, missingIdB));
+    EXPECT_EQ(addedId, relocatedTracks.first().deletedTrackId());
+    const TrackId stillMissingId = (relocatedId == missingIdA) ? missingIdB : missingIdA;
+    const QString stillMissingLocation = (relocatedId == missingIdA)
+            ? missingFileB.location()
+            : missingFileA.location();
+
+    ASSERT_TRUE(query.prepare("SELECT COUNT(*) FROM library WHERE id=:id"));
+    for (const auto& trackId : {missingIdA, missingIdB}) {
+        query.bindValue(":id", trackId.toVariant());
+        ASSERT_TRUE(query.exec());
+        ASSERT_TRUE(query.next());
+        EXPECT_EQ(1, query.value(0).toInt())
+                << "Library row of track" << trackId.toString().toStdString()
+                << "has been deleted";
+    }
+
+    EXPECT_EQ(addedFile.location(), trackDAO.getTrackLocation(relocatedId));
+    EXPECT_EQ(stillMissingLocation, trackDAO.getTrackLocation(stillMissingId));
+    ASSERT_TRUE(query.prepare(
+            "SELECT fs_deleted FROM track_locations WHERE location=:location"));
+    query.bindValue(":location", stillMissingLocation);
+    ASSERT_TRUE(query.exec());
+    ASSERT_TRUE(query.next());
+    EXPECT_EQ(1, query.value(0).toInt());
+
+    EXPECT_THAT(trackDAO.getAllTrackLocations(),
+            UnorderedElementsAre(addedFile.location(), stillMissingLocation));
+}
+
 // Regression test for the bug where a BPM-locked track without a beatgrid
 // loses its lock when reloaded from the database.
 // https://github.com/mixxxdj/mixxx/issues/15196

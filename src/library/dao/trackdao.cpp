@@ -1911,6 +1911,10 @@ bool TrackDAO::detectMovedTracks(
     const int filenameColumn = oldTrackQueryRecord.indexOf(TRACKLOCATIONSTABLE_FILENAME);
     const int durationColumn = oldTrackQueryRecord.indexOf(LIBRARYTABLE_DURATION);
 
+    // Reusing one of these would delete the library row of the track that
+    // has just been relocated to it.
+    QSet<DbId> usedNewTrackLocationIds;
+
     // For each track that's been "deleted" on disk...
     while (oldTrackQuery.next()) {
         if (*pCancel) {
@@ -1948,6 +1952,15 @@ bool TrackDAO::detectMovedTracks(
             VERIFY_OR_DEBUG_ASSERT(nextTrackLocation != oldTrackLocation) {
                 continue;
             }
+            const auto nextTrackLocationId =
+                    DbId(newTrackQuery.value(newTrackLocationIdColumn));
+            if (usedNewTrackLocationIds.contains(nextTrackLocationId)) {
+                kLogger.info()
+                        << "Skipping potential moved track location"
+                        << nextTrackLocation
+                        << "that has already been used for another missing track";
+                continue;
+            }
             kLogger.info()
                     << "Found potential moved track location:"
                     << nextTrackLocation;
@@ -1962,7 +1975,7 @@ bool TrackDAO::detectMovedTracks(
             if (newTrackLocationSuffixMatch < nextSuffixMatch) {
                 newTrackLocationSuffixMatch = nextSuffixMatch;
                 newTrackId = TrackId(newTrackQuery.value(newTrackIdColumn));
-                newTrackLocationId = DbId(newTrackQuery.value(newTrackLocationIdColumn));
+                newTrackLocationId = nextTrackLocationId;
                 newTrackLocation = nextTrackLocation;
             }
         }
@@ -2015,6 +2028,7 @@ bool TrackDAO::detectMovedTracks(
                 continue;
             }
         }
+        usedNewTrackLocationIds.insert(newTrackLocationId);
 
         // Update the location foreign key for the existing row in the
         // library table to point to the correct row in the track_locations
