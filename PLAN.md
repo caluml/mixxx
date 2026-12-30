@@ -49,8 +49,12 @@ Tracking issue: [mixxxdj/mixxx#16754](https://github.com/mixxxdj/mixxx/issues/16
 - **No primary key change.** One additive, backwards-compatible schema revision
   (three SQL statements). Older Mixxx versions can still open the database.
 - **Each file is hashed once.** New files are hashed by the scan that finds
-  them. Existing tracks are hashed once by a background job. Scans that find no
-  new files don't get slower.
+  them. Existing tracks are hashed once, by a **first full run**: a library
+  scan that starts at the first start with the option. It shows the scan's
+  progress window, can be cancelled, and Mixxx stays usable meanwhile. If it's
+  cancelled, it carries on at the next start. After it has completed, scans
+  that find no new files don't get slower, and nothing hashes at startup or in
+  the background.
 - **Performance** ([section 12](#12-performance-measurements-and-estimates)).
   - A scan that finds **2000 new MP3s** (16 GB) takes an estimated
     **40–100 s** on an SSD today.
@@ -82,7 +86,7 @@ Tracking issue: [mixxxdj/mixxx#16754](https://github.com/mixxxdj/mixxx/issues/16
   - **Phase 2 adds the UI**: settings, finer summaries, a duplicates view,
     optional review before re-linking, and searching a folder for missing tracks.
   - Rough effort, for an experienced Mixxx C++ contributor and excluding review
-    time: Phase 1 about **3–5 weeks**, Phase 2 about **1–8 weeks** depending on
+    time: Phase 1 about **2–4 weeks**, Phase 2 about **1–8 weeks** depending on
     which UI items are wanted ([section 7](#7-implementation-phases-steps-and-effort)).
 - **Tests:** the logic that decides what gets re-linked can be tested
   automatically and completely. What depends on the outside world cannot:
@@ -235,8 +239,8 @@ Reusable when replying on the issue:
 | Concern raised | Answer |
 |---|---|
 | "The MD5 changes whenever a tag changes" | The checksum covers only the encoded audio. Tags, cover art, padding and chunk order are excluded. Checked: 47 of 47 tag edits left it unchanged, while the whole-file MD5 changed every time. |
-| "Hashing every file during scanning made the scanner slow" | Nothing is hashed during a normal scan. Each file is hashed **once**, in the background or while it is being analysed anyway. At scan time, only new files are hashed, and only if missing tracks could match them. |
-| "20,000 tracks × 0.1 s = half an hour before a gig" | It never runs at startup and never blocks anything. It is a low-priority, resumable background job that pauses while a deck is playing. The cost is paid once per file. |
+| "Hashing every file during scanning made the scanner slow" | Each file is hashed **once**. A normal scan only hashes the files it finds new. Existing tracks are hashed by one full run when the feature is turned on, and never again. |
+| "20,000 tracks × 0.1 s = half an hour before a gig" | That cost is paid once, by the first full run, at the first start with the feature turned on (an opt-in). It runs in the scanner's thread with the scan's progress window and Cancel button, and Mixxx stays usable. If cancelled, it continues at the next start until done. After that, nothing hashes at startup or in the background. |
 | "AcoustID/Chromaprint (CMRT) will solve this" | It's a different job. A fingerprint recognises *the same recording or mastering*, even after re-encoding. That is fuzzy, needs full decoding and a threshold, and is opt-in. A checksum recognises *the same file content*: exact, no false matches, no decoding, the same on every platform, and cheap. For re-linking a renamed file, exact is what's needed. The two complement each other. |
 | "Traktor uses AUDIO_ID (a waveform thumbnail)" | That is a perceptual fingerprint of decoded audio, with the same trade-offs as above. |
 | "Match on title/artist/MusicBrainz ID" | Metadata is exactly what people change when they reorganise. It works as a fallback (PR #14507), not as an identity. |
@@ -282,10 +286,14 @@ the same positions, or re-linked cues would be off. A concrete case: Mixxx's
 MP3 decoder **always drops the first MP3 frame**, so that frame must be part of
 the checksum. The reason is [explained below](#why-mixxxs-mp3-decoder-drops-the-first-frame).
 
+**A file is only hashed if its content is recognised as its format.** The file
+extension alone is never enough, so a text file named `date.mp3` or `date.aac`
+gets no checksum.
+
 | Mixxx file types | Container | Hashed | Excluded (what tag editors change) |
 |---|---|---|---|
 | mp3, mp2 | MPEG audio | From the first valid frame (incl. the LAME/Xing frame) to the start of the trailing tags | ID3v2 at the start (incl. padding/footer); ID3v1, APEv1/v2, Lyrics3v2 and appended ID3v2 at the end |
-| aac (ADTS), ac3, mpc, wv | Raw stream + tags | Bytes between a leading ID3v2 and the trailing tags | Same as mp3 |
+| aac, adts (ADTS or ADIF), ac3, mpc, wv | Raw stream + tags | Bytes between a leading ID3v2 and the trailing tags. Only if the stream starts with its signature: `wvpk`, `MPCK`/`MP+`, `ADIF`, or, for ADTS and AC-3, a valid frame header followed by a second one | Same as mp3 |
 | flac | FLAC | All audio frames after the last metadata block | All metadata blocks (comments, pictures, padding…); ID3 tags added by bad taggers |
 | m4a, mp4, m4v, mov, 3gp, stem.mp4 | ISO BMFF | Payload of every top-level `mdat` box (see the open point below) | `moov` incl. `udta/meta/ilst` (tags, cover art), `free`/`skip`. Chunk offsets inside `moov` change when tags grow. |
 | ogg (Vorbis, FLAC, Speex), opus | Ogg | Every **packet** except the comment packet, each prefixed with its length | Page headers: tag writers re-paginate and renumber pages, which changes the bytes of *every* following page. Vorbis comment and `OpusTags` packets. |
@@ -293,7 +301,7 @@ the checksum. The reason is [explained below](#why-mixxxs-mp3-decoder-drops-the-
 | aiff, aifc | IFF | `COMM` and `SSND` chunk payloads | `ID3 `, `NAME`, `AUTH`, `ANNO`, … and chunk order |
 | caf | CAF | `desc`, `kuki` (decoder config), `pakt` (priming/remainder frames) and `data` chunks | `info` and the rest |
 | wma | ASF | Stream Properties Objects (codec config) from the Header Object, and the Data Object (the audio packets) | The rest of the Header Object (where the tags are) |
-| mod, it, s3m, stm, xm, okt | Tracker module | Whole file | Nothing (there is no separate tag area, and Mixxx does not write tags to these) |
+| mod, it, s3m, stm, xm, okt | Tracker module | Whole file, only if it has its format's signature (e.g. `M.K.` at 1080 for mod, `IMPM` for it, `SCRM` at 44 for s3m). Old 15-sample MODs have none and get no checksum | Nothing (there is no separate tag area, and Mixxx does not write tags to these) |
 
 Each hashed part is fed to MD5 as a tagged, length-prefixed section, so the
 input is unambiguous; Ogg is hashed per logical stream. The exact version-1
@@ -451,31 +459,51 @@ Size: about 32 bytes plus index per track, so a few MB for 100,000 tracks.
 
 A checksum is only useful if it was computed **before** the file was renamed,
 because the old file is gone afterwards. So existing tracks need checksums up
-front. There are three triggers:
+front.
 
-| # | Trigger | Cost | Covers |
+**Rule:** hashing happens only in a library scan, which shows its progress
+window, can be cancelled and leaves Mixxx usable. Never in the background,
+never on deck load, and never unannounced.
+
+| # | When | Cost | Covers |
 |---|---|---|---|
-| T1 | **During the scan.** Hash every file *added in this scan*. | One full read per new file (section 12.4), with progress and cancel | Every new file: it is matched against missing tracks now, and protected against later renames |
-| T2 | **During analysis** (track loaded into a deck, or batch analysis), when the analyzer has just read the whole file. | Nearly free, since the file is in the OS cache. | Tracks with beatgrids and cues, i.e. the most valuable ones |
-| T3 | **Background fill-in.** Low thread priority, one file at a time, small batches per transaction, resumable, pauses while a deck is playing. | One-time, proportional to library size (table below). | Everything else, including tracks analysed before this feature existed |
+| T1 | **Every scan:** hash every file *added in this scan*, before matching. | One full read per new file (section 12.4) | Every new file: it is matched against missing tracks now, and protected against later renames |
+| F | **First full run:** at the end of a scan, hash every present track that has no checksum of the current version. A scan is started at startup until one has completed (see below). | One-time, proportional to library size (section 12.5) | Every existing track. Also tracks that entered the library without a scan (dragged into a deck or playlist, *Browse*, playlist import), at the next scan |
 
-T1 and T3 are required. T2 is an optimisation that makes the most valuable
-tracks safe soonest.
+**F in detail:**
 
-Rough one-time cost of T3, assuming 10 MB per track (FLAC and WAV are 3–4×
-larger, so proportionally slower). These are estimates from typical read speeds
-plus the hash speeds measured above:
+- It is the scan's last step, so cancelling it keeps everything else the scan
+  did. It saves in batches of 100, so a cancelled run loses at most one file's
+  work, and the next scan carries on with the tracks that are left.
+- When a scan with the option completes it,
+  `mixxx.audio_digest.existing_tracks_version` in the database's `settings`
+  table is set to the current `audio_digest_version`, and
+  `mixxx.audio_digest.last_complete_scan_at` to the time of that scan
+  (ISO 8601, UTC). Every later scan that ends with every track hashed updates
+  the time, so it says when the library was last known to be fully hashed.
+  It's logged at startup, for bug reports. **At startup, while that
+  value is missing or lower, a scan is started**, so the run is forced and
+  continues at every start until done. The flag, not a "tracks without a
+  checksum" check, decides this: otherwise one file dragged into a deck would
+  start a full library scan at the next start.
+- The flag is in the database, not in `mixxx.cfg`, because it describes the
+  database: a new database, a restored backup or a reverted one (13.4) gets
+  its own first full run. Found while testing: with the flag in `mixxx.cfg`, a
+  new database was never hashed at startup.
+- The scan's progress bar counts the tracks still to hash, and `mixxx.log`
+  logs progress after every batch.
+- Bumping `audio_digest_version` starts a new full run at the next start.
 
-| Storage | Per track | 1,000 tracks | 20,000 tracks |
-|---|---|---|---|
-| NVMe SSD (hashing is the limit) | 5–30 ms | 5–30 s | 2–10 min |
-| SATA SSD (~500 MB/s) | 20–30 ms | 20–30 s | 7–10 min |
-| Hard disk (~150 MB/s) | ~70 ms | ~70 s | ~25 min |
-| USB 2 stick (~30 MB/s) | ~330 ms | ~5.5 min | ~2 h |
+**Rejected alternatives**, all because the feature must not cause performance
+hits at unexpected times, which is what people already (wrongly) fear from it:
 
-This is why T3 must never block startup or a scan, must pause while decks are
-playing (so it doesn't compete with track loading on slow disks), and must
-remember its progress.
+| Alternative | Why not |
+|---|---|
+| Background job (low priority, pauses while a deck plays) | Runs at times the user didn't choose, competing for the disk with track loading. Also the most code: a worker thread, its own database connection and clean shutdown |
+| Hash when a track is loaded into a deck | A track that was already analysed isn't read in full when it's loaded, so this adds a full read of the file just when a DJ loads it, the worst possible moment on a hard disk or USB stick. And it would take ages to cover a whole collection |
+| Hash after analysis (`AnalyzerThread`) | Almost free, but runs during a set when a newly added track is loaded. New files are hashed by T1 anyway |
+| A separate "compute checksums" action only (menu item or Analyze view) | Leaves existing tracks unprotected until the user finds and runs it, so the feature does nothing for most libraries. Still useful as phase 2 UI (2.1) |
+| A standalone one-time tool | Needs packaging for three OSes, must never run while Mixxx has the database open, and most users won't run it |
 
 ### 5.5 Matching at the end of a scan
 
@@ -516,7 +544,7 @@ each is its own track.
 | 9 | Audio changed in place (mp3gain, re-encode, trim) | `0abcd /a/track1.mp3` | `9f3e1 /a/track1.mp3` | Same path, so same track, data kept. Cues may no longer fit the audio | Same as today. The stored checksum `0abcd` is now **stale** and isn't refreshed (step 3.3 would do that), so a later rename of this file isn't re-linked by checksum |
 | 10 | Audio changed and moved, same name | `0abcd /a/track1.mp3` | `9f3e1 /b/track1.mp3` | Re-linked by file name and length, if the length is still within 1 s | No checksum match, so today's rule applies: same as today |
 | 11 | Audio changed and renamed | `0abcd /a/track1.mp3` | `9f3e1 /a/track2.mp3` | Like 4: new track, old one missing | Same as today. Never a wrong match |
-| 12 | No checksum stored yet (the background fill-in, T3, hasn't reached it), renamed | `----- /a/track1.mp3` | `0abcd /a/track2.mp3` | Like 4 | Same as today. A move with the same name is still re-linked by file name (3) |
+| 12 | No checksum stored yet (the first full run was cancelled before it reached the file), renamed | `----- /a/track1.mp3` | `0abcd /a/track2.mp3` | Like 4 | Same as today. A move with the same name is still re-linked by file name (3) |
 | 13 | Two copies, both missing, one comes back | `def12 /a/x/track1.mp3`<br>`def12 /a/y/track1.mp3` | `def12 /b/x/track1.mp3` | Both match the new file. Whichever missing track is processed last ends up with it, and the other track's library row is **deleted**, orphaning its data (bug 2.5) | The best match (`x/track1.mp3`, the longest common path ending, then the lowest id) is re-linked. The other stays in *Missing Tracks* with its data. Needs step 1.0 |
 | 14 | Two copies, both moved | `def12 /a/x/track1.mp3`<br>`def12 /a/y/track1.mp3` | `def12 /b/x/track1.mp3`<br>`def12 /b/y/track1.mp3` | Each is re-linked to the file with the longest common path ending, as long as the file names didn't change | Each is re-linked, paired by the longest common path ending, also if the files were renamed. Each file is used only once |
 | 15 | Moved and also copied | `0abcd /a/x/track1.mp3` | `0abcd /b/x/track1.mp3`<br>`0abcd /c/track1.mp3` | Re-linked to the best path match. The other file is a new track without data | Same choice. The other file is a new track without data, logged as a **duplicate** |
@@ -539,6 +567,12 @@ detectMovedTracks():
   pass 2 (existing):   file name + duration, for the tracks that remain,
                        skipping every location already used        <- also fixes 2.5
   report:              added files whose checksum equals a present track = duplicates
+
+last step of cleanUpScan():
+  for each present track without a checksum of the current version:
+      hash it, store in batches of 100               (F: progress + cancel)
+  if not cancelled: settings mixxx.audio_digest.existing_tracks_version = current version,
+                                    mixxx.audio_digest.last_complete_scan_at = now
 ```
 
 The candidate query, tested against the real schema. `EXPLAIN QUERY PLAN`
@@ -594,8 +628,8 @@ explicitly.
   (section 5.10).
 - With that option, re-linking by checksum is on, and every match found is
   applied.
-- The background fill-in (T3) runs with conservative built-in defaults: low
-  priority, one file at a time, paused while a deck is playing.
+- The first full run (F, 5.4) starts at the first start with the option, in
+  the scan's progress window, and continues at the next start if cancelled.
 - Feedback uses what already exists. The scan summary already shows
   "%n moved track(s) detected" in both the legacy UI
   (`mixxxmainwindow.cpp:1286`) and the QML UI (`qmllibraryproxy.cpp:278`), and
@@ -608,11 +642,12 @@ explicitly.
 
 **Phase 2: UI** (steps 2.1–2.7 in section 7)
 
-- Preferences: switches for checksum re-linking, the background job, and
-  "pause while playing". These are only shown, and only take effect, when
-  Mixxx was started with `--enable-audio-hashing` (section 5.10).
+- Preferences: a switch for re-linking by checksum. Turning it on starts the
+  first full run, or asks first ("N tracks have no checksum yet. Compute now?
+  About X min."). Only shown, and only takes effect, when Mixxx was started
+  with `--enable-audio-hashing` (section 5.10).
 - Scan summary: "N tracks re-linked (M by audio checksum), K duplicates found".
-- Progress for the background job.
+- A clearer progress text during the first full run ("Computing checksums: N of M").
 - Optional "review re-links before applying them" instead of always accepting.
 - A duplicates view.
 - "Find missing tracks in a folder…" in *Missing Tracks*.
@@ -647,8 +682,8 @@ Cases to know about:
 | Track **loaded in a deck** (or still cached in memory) when its file is renamed, then rescan | The **database is re-linked correctly**. Playback continues on Linux and macOS, because the open file stays readable after a rename. But the in-memory `Track` object keeps the **old path** until it is unloaded and evicted from `GlobalTrackCache` | Pre-existing: today's file-name re-links have the same gap. See "Gap" below |
 | Same, on **Windows** | Windows usually refuses to rename or move a file that another program has open, and Mixxx keeps a loaded deck's file open. So the tagger or file manager reports an error | Not verified on Windows. Eject the deck first |
 | Rename happens **during a scan** | The file may be seen at neither path or at both | Neither: the next scan re-links it. Both: logged as a duplicate, and the *next* scan does **not** re-link it, because only files added in the current scan are candidates. Phase 3 step 3.1 ("pristine" tracks) covers this. In practice, wait for a running scan to finish |
-| Rename happens **while the background job (T3) is hashing that file** | Linux/macOS: the open file is hashed to the end and stored for the old location, which is correct because the content is the same. If the file is gone before it's opened, it's skipped and retried. Windows: the rename fails, as above | The size and modification-time check (5.4) catches files that change while being hashed |
-| File renamed **before its checksum was computed** (new file, or T3 hasn't reached it yet) | Not re-linked by checksum. Today's file-name + duration pass still applies | Same as with Mixxx closed. Running Mixxx for longer before renaming helps, because T3 has more time |
+| Rename happens **while the first full run (F) is hashing that file** | Linux/macOS: the open file is hashed to the end and stored for the old location, which is correct because the content is the same. If the file is gone before it's opened, it gets no checksum (stored as "can't be computed"), and the next scan finds it missing. Windows: the rename fails, as above | Same as renaming during any scan: wait for it to finish |
+| File renamed **before its checksum was computed** (the first full run was cancelled before reaching it) | Not re-linked by checksum. Today's file-name + duration pass still applies | Let the first full run complete before renaming files |
 | A scan runs **without** `--enable-audio-hashing` after the rename | Handled as today. That chance to re-link by checksum is lost, because the renamed file is no longer "new" at the next scan | See 5.10 |
 
 **Gap: a loaded track keeps its old path in memory.** A scan re-link currently
@@ -687,8 +722,7 @@ build without the feature.
 |---|---|---|
 | Schema revision (5.3) | **Not applied.** The database stays at revision 40 | Applied on first start |
 | T1: hashing new files during a scan | Off | On |
-| T2: hashing after analysis | Off | On |
-| T3: background fill-in | Not started | Started |
+| F: first full run of existing tracks | Off | At the first start, and every start until it has completed |
 | Pass 1: re-linking by checksum | Off. Only today's file-name + duration pass runs | On |
 | Duplicate logging | Off | On |
 | Phase 2 preferences and UI | Hidden | Shown |
@@ -701,8 +735,8 @@ the option):
   description for `--help`, a `bool m_enableAudioHashing`, and a getter
   `getEnableAudioHashing()`.
 - Read it once at startup (`CmdlineArgs::Instance()`), for example in
-  `CoreServices`, and hand it to `TrackCollectionManager`, `LibraryScanner`,
-  `TrackDAO` and the analyzer. Don't read the global in many places, so that
+  `CoreServices`, and hand it to `TrackCollectionManager`, `LibraryScanner`
+  and `TrackDAO`. Don't read the global in many places, so that
   tests can switch it per test case.
 - **Keep the schema change behind the option too.** `MixxxDb::initDatabaseSchema()`
   already takes the target revision as a parameter. Pass 40 without the option
@@ -714,7 +748,7 @@ the option):
   revision 41. A start without the option logs "newer and backwards compatible"
   (`SchemaManager` already handles this) and leaves the new columns alone. When
   today's re-link deletes an old location row, its checksum goes with it; the
-  new location gets one from T3 the next time the option is on. Nothing breaks
+  new location gets one from the next scan with the option (F). Nothing breaks
   and nothing is ever wrongly matched.
 - **Log it.** At startup, log whether audio hashing is on, so bug reports show
   it.
@@ -801,16 +835,16 @@ DJ setup first, and AI-written text in it must carry the AI disclaimer.
 
 | Step | What | Size (code + tests) | Complexity | Effort | Main risk |
 |---|---|---|---|---|---|
-| **Phase 1: no UI, always accept moves** | | | | **~3–5 weeks** | |
+| **Phase 1: no UI, always accept moves** | | | | **~2–4 weeks** | |
 | 1.0 | Fix the "taken over" re-link bug (2.5) | ~20 + ~60 | Low | 0.5–1 day | None worth noting |
 | 1.1 | Audio checksum component | ~600 + ~400 | Medium | 4–7 days | Crash or hang on malformed files |
 | 1.2 | Schema revision + DAO helpers + `--enable-audio-hashing` option | ~200 + ~140 | Low | 1.5–2.5 days | Revision number clash with CMRT |
-| 1.3 | Fill in checksums: T2 (analysis) and T3 (background) | ~480 + ~150 | Medium–High | 6–9 days | Disturbing playback on slow disks; thread shutdown |
+| 1.3 | First full run: hash existing tracks in a scan, forced at startup until done | ~90 + ~20 | Low–Medium | 1–2 days | A long first scan on slow disks |
 | 1.4 | Re-link by checksum at the end of a scan (T1 + pass 1), and update tracks loaded in decks | ~270 + ~450 | Medium | 4.5–6.5 days (+2–3 for an end-to-end test) | Data loss if relocation or transactions go wrong |
 | **Phase 2: UI** | | | | **~1–8 weeks** (by scope) | |
 | 2.1 | Preferences switches | ~150 | Low | 1–2 days | — |
 | 2.2 | Detailed scan summary (both UIs) | ~50 + translations | Low | 0.5–1 day | — |
-| 2.3 | Progress for the background job | ~200 | Medium | 2–3 days | UI clutter |
+| 2.3 | Progress text for the first full run | ~50 + translations | Low | 0.5–1 day | — |
 | 2.4 | Review re-links before applying | ~500 | Medium–High | 5–8 days | Changes the scan workflow |
 | 2.5 | Duplicates view | ~400–600 | Medium–High | 4–7 days | Overlap with CMRT's UI |
 | 2.6 | "Find missing tracks in a folder…" | ~300–400 | Medium | 3–5 days | Long-running hashing from the UI |
@@ -899,30 +933,31 @@ re-linked automatically, and nothing in the UI changes except that the existing
 - **Manual check:** a database upgraded by this build still opens in the
   previous Mixxx release.
 
-#### Step 1.3: fill in the checksums (T2 and T3)
+#### Step 1.3: the first full run (F): hash the existing tracks
 
-- **T2, during analysis:** in `AnalyzerThread` (`src/analyzer/analyzerthread.cpp`),
-  compute a missing checksum right after a track has been analysed, while the
-  file is still in the OS cache.
-  - Effort: about 1 day, low–medium complexity (~80 lines).
-  - It could be its own small PR.
-- **T3, background fill-in:** a worker thread, for example owned by
-  `TrackCollectionManager` (CMRT's AcoustID worker uses a similar pattern). It:
-  - selects present files where `audio_digest_version` is NULL or older than the
-    current version, tracks with cues or beatgrids first;
-  - runs at low priority, one file at a time, saving in small batches;
-  - checks size and modification time before and after hashing, to skip files
-    that are still being copied;
-  - pauses while a deck is playing, and is resumable;
-  - only runs when Mixxx was started with `--enable-audio-hashing`, and in
-    phase 1 is configured only by built-in defaults.
+Done after 1.4, which already hashes new files (T1). Design and rejected
+alternatives: section 5.4.
 
-  Effort: 5–8 days, medium–high complexity (~400 lines). Threading, one
-  database connection per thread, clean shutdown while hashing, and staying out
-  of the way of playback are the hard parts.
-- **Check:** the columns fill in; there are no audio dropouts or slow deck loads
-  while it runs (test on a hard disk or USB stick); CPU and disk load are
-  acceptable.
+- **Files:**
+  - `src/library/scanner/libraryscanner.cpp`:
+    `computeAudioDigestsOfExistingTracks()`, the last step of `cleanUpScan()`.
+    It hashes every present track without a checksum of the current version,
+    in batches of 100 per transaction, checks Cancel between files, adds the
+    count to the progress bar, and sets the flag when it completes.
+  - `src/library/dao/trackdao.cpp`: `countTrackLocationsWithoutAudioDigest()`,
+    and `get/setAudioDigestVersionOfExistingTracks()` and
+    `getLastCompleteAudioDigestScanTime()` for the flag and its time in the
+    database's `settings` table.
+  - `src/coreservices.cpp`: start a scan at startup while the flag is lower
+    than `kAudioDigestVersion`.
+- **Effort:** 1–2 days. Low–medium complexity: it reuses the T1 loop and the
+  scanner's thread, progress window and Cancel.
+- **Tests:** the count helper and the flag in `trackdao_test.cpp`. The scanner
+  part needs the real-scan test of open question 12.
+- **Check by hand:** first start with the option starts a scan that hashes
+  every track; Mixxx stays usable; Cancel stops it and the next start carries
+  on; once done, a restart doesn't start a scan; a file dragged into a deck
+  gets its checksum at the next scan.
 
 #### Step 1.4: re-link by checksum (the user-visible result)
 
@@ -960,9 +995,9 @@ UI), and summary messages exist in both.
 
 | Step | Change | Where (likely) | Notes |
 |---|---|---|---|
-| 2.1 | Preferences → Library: "Re-link renamed and moved files using an audio checksum"; "Compute checksums for all tracks in the background"; "Pause while a deck is playing" | `src/preferences/dialog/dlgpreflibrary.*` | Only shown when started with `--enable-audio-hashing` (5.10) |
+| 2.1 | Preferences → Library: "Re-link renamed and moved files using an audio checksum". Turning it on starts the first full run, or asks first | `src/preferences/dialog/dlgpreflibrary.*` | Only shown when started with `--enable-audio-hashing` (5.10) |
 | 2.2 | Scan summary: "N tracks re-linked (M by audio checksum), K duplicates found" | `mixxxmainwindow.cpp:1273–1290`, `qmllibraryproxy.cpp:268–280`, `LibraryScanResultSummary` | New strings need translation |
-| 2.3 | Progress of the background job (e.g. next to the analysis progress in the sidebar) | Library sidebar / status area | Optional; the log covers phase 1 |
+| 2.3 | Progress text in the scan window during the first full run: "Computing checksums: N of M" | `src/library/scanner/libraryscannerdlg.*` | Optional; phase 1 has the progress bar and the log |
 | 2.4 | Option to **review re-links before they are applied**: a list of old → new paths with accept/reject | Scanner, plus a new dialog | Requires storing proposed re-links and applying them later, instead of inside the scan |
 | 2.5 | Duplicates view: groups of tracks with identical audio | New sidebar item or a search filter | Coordinate with CMRT's planned duplicates UI |
 | 2.6 | *Missing Tracks* → "Find in folder…": hash a chosen folder and re-link matches | `src/library/missing_hidden/` | This is the manual re-link the maintainers asked for in PR #14507; covers files moved outside library folders |
@@ -1000,7 +1035,7 @@ anyway.
 | Database helpers (1.2) | `trackdao_test` | **Full** | — |
 | Matching rules (1.0, 1.4): both passes, tie-breaks, duplicates, unavailable folders, the 2.5 bug | `trackdao_test`, with checksums written straight into the database | **Full** | — |
 | Scanner wiring (1.4): T1 hashing at scan end, transaction handling, cancel | Only with a **new end-to-end scan test**: copy test files into a temp library folder, scan, add a cue, rename and re-tag a file on disk, rescan, check the same track id and cue. Recommended as part of 1.4. | **Most of it**, if that test is added; **none** without it | Very large libraries; cancelling mid-scan |
-| Background job (1.3) | Unit tests for selecting, batching, versioning and the before/after file check | **Logic yes; timing no.** Priority and "pause while playing" are hard to test automatically. | Disk load on a hard disk or USB stick during playback; long runs; quitting Mixxx while hashing |
+| First full run (1.3) | `trackdao_test` for selecting and counting; the scanner part only with the real-scan test (question 12) | **Selection yes; scanner wiring no** | A long first run on a hard disk or USB stick; cancelling and restarting; quitting Mixxx while hashing |
 | Cues still in the right place after re-linking | Indirect: same checksum means same audio bytes, so same decoding | **Logically covered** | A listening check on a real DJ setup |
 | Platform decoders (MP4 `elst`/`iTunSMPB`; CoreAudio; Media Foundation) | CI runs the tests on Linux, macOS and Windows, but no test compares decoder offsets against container metadata | **Partial** | Must be investigated per platform (open question 6) |
 | UI (phase 2) | Little; some model-level tests are possible | **Low** | Manual |
@@ -1020,7 +1055,7 @@ Two optional additions would raise coverage further:
    loops, edit beatgrids, add the tracks to a playlist and a crate, and play
    some so they appear in history.
 3. Start the test build with `--enable-audio-hashing` (and on every later
-   start). Let checksums fill in (step 1.3), then close Mixxx.
+   start). Let the first full run (step 1.3) complete, then close Mixxx.
 4. With a real tagger (Picard, Kid3, MusicBee or Mp3tag), rename the files using
    a naming pattern, move them into new folders, edit tags and add large cover
    art. Also rename a folder with many files.
@@ -1034,8 +1069,11 @@ Two optional additions would raise coverage further:
    (later: reported in the UI), nothing re-linked.
 7. Unplug an external library drive and rescan. Expect: nothing re-linked to
    other copies.
-8. Run on a hard disk and a USB stick while playing a mix. Expect no dropouts,
-   no slow deck loads, and the background job pausing while decks play.
+8. On a hard disk and a USB stick: start with the option on a library that has
+   no checksums yet, cancel the first full run, restart and let it complete.
+   Expect: it carries on where it stopped, Mixxx stays usable, and later
+   starts don't start a scan. Then play a mix while a scan finds a few hundred
+   new files. Expect no dropouts.
 9. Open the upgraded database with the previous Mixxx release.
 10. **Renames while Mixxx is running** (section 5.9). With Mixxx open, load one
     of the tracks into a deck and play it, and leave a few others unloaded.
@@ -1057,7 +1095,7 @@ Two optional additions would raise coverage further:
 | Audio changed in place (mp3gain/aacgain, re-encode, trim, normalise, FLAC re-compression) | No checksum match, so today's heuristics apply. Never a wrong match. |
 | Audio changed in place *after* the checksum was stored | Stale checksum, so that file can't be re-linked by checksum later (fallback applies). Never a wrong match. Step 3.3 can refresh it. |
 | A tool adds, removes or rewrites the MP3 info frame | Checksum changes, so no re-link by checksum. This is intended (section 5.1). |
-| File picked up by a scan while still being copied | Size and modification time are checked before and after hashing; a changed file is retried later. |
+| File picked up by a scan while still being copied | Hashed as it is at that moment, so the checksum may not match the finished file. A later rename of that file isn't re-linked by checksum. Never a wrong match. Step 3.3 would refresh it. |
 | Several files with identical audio | Deterministic choice, and duplicates logged. |
 | Unplugged drive or network share | Tracks under an unavailable library root are not re-linked. |
 | Files moved outside library folders | Not found automatically (step 2.6: manual folder search). |
@@ -1068,7 +1106,7 @@ Two optional additions would raise coverage further:
 | Files renamed or moved while Mixxx is running | Re-linked at the next rescan, as if Mixxx had been closed. A track loaded in a deck gets its new path in memory too (step 1.4). Details in 5.9. |
 | Files renamed during a scan | May be seen at both paths and logged as a duplicate, and then not re-linked later (step 3.1 would cover it). Wait for a scan to finish. |
 | Mixxx started without `--enable-audio-hashing` | Exactly today's behaviour. Renames handled by such a run can't be re-linked by checksum later. |
-| Hashing rules need a fix later | Bump `audio_digest_version`. Present files are re-hashed by T3; missing files keep the old version and only match old-version checksums. Keep version bumps rare. |
+| Hashing rules need a fix later | Bump `audio_digest_version`. The next start runs a new first full run (F) that re-hashes the present files; missing files keep the old version and only match old-version checksums. Keep version bumps rare. |
 
 ---
 
@@ -1081,8 +1119,9 @@ Two optional additions would raise coverage further:
 4. **Phase 1 behaviour:** is "always accept track moves" with no UI acceptable
    for a first release, given that the feature is opt-in through
    `--enable-audio-hashing` (5.10)?
-5. **T2:** is computing the checksum in `AnalyzerThread` acceptable, or should
-   it go in a separate worker?
+5. **First full run:** is it OK to start a scan at startup that hashes the
+   whole library once (cancellable, carries on at the next start), given
+   that the user opted in? Or should phase 2 ask first (5.8)?
 6. **MP4 timing:** do CoreAudio or Media Foundation use `elst` or `iTunSMPB`? If
    yes, include the audio track's `elst` in the checksum.
 7. **Order of passes**, together with PR #14507: checksum → file name + duration
@@ -1133,9 +1172,9 @@ Two optional additions would raise coverage further:
    `ctest` or the `mixxx-test` binary. Work on feature branches in your fork
    (`origin`) and keep `main` in sync with `upstream`.
 5. **Work order:** phase 1 (1.0 → 1.1 → 1.2 → 1.3 → 1.4), then the phase 2 UI
-   steps that are wanted, then phase 3 extras. 1.4 can be developed before
-   1.3: without 1.3 it only re-links files that were added to the library
-   after Mixxx was first started with `--enable-audio-hashing`.
+   steps that are wanted, then phase 3 extras. 1.4 was done before 1.3:
+   without 1.3 it only re-links files that were added to the library after
+   Mixxx was first started with `--enable-audio-hashing`.
 
 ---
 
@@ -1214,15 +1253,15 @@ thread, MD5 (~560 MB/s with Qt-like code):
 **This moves work rather than adding it.**
 - Every file needs a checksum *before* it is renamed, or the rename can't be
   detected.
-- Hashing a new file during the scan means the background job never has to.
+- Hashing a new file during the scan means no later run ever has to.
 - If files were just copied or re-tagged, they are often still in the OS
   cache. Hashing is then faster than the table shows.
 
 **Mitigations:**
 - The scan shows progress and can be cancelled. Files left unhashed are picked
-  up by the background job.
+  up by the next scan (F, 5.4).
 
-### 12.5 One-time background fill-in (T3), 10 MB per track, MD5
+### 12.5 One-time first full run (F), 10 MB per track, MD5
 
 | Storage | Per track | 20,000 tracks |
 |---|---|---|
@@ -1231,8 +1270,9 @@ thread, MD5 (~560 MB/s with Qt-like code):
 | Hard disk | ~75 ms | ~25 min |
 | USB 2 | ~330 ms | ~2 h |
 
-This supersedes the T3 table in 5.4. T2 adds ~18 ms to an analysis that takes
-seconds.
+This is the extra time of the first scan with the option. It runs in the
+scanner's thread, so Mixxx stays usable, but on a hard disk or USB stick it
+competes with track loading.
 
 ### 12.6 Decisions, and how to measure locally
 
@@ -1264,7 +1304,9 @@ not on a real Mixxx database.
 - **The feature's schema changes:**
   - two columns and an index in `track_locations`;
   - the schema version keys `mixxx.schema.version` and
-    `mixxx.schema.last_used_version` in the database's `settings` table.
+    `mixxx.schema.last_used_version` in the database's `settings` table, and
+    after the first full run `mixxx.audio_digest.existing_tracks_version` and
+    `mixxx.audio_digest.last_complete_scan_at`.
 - **Unreleased schema changes from `main`:** revision 40 adds
   `library.tuning_frequency_hz`. **Mixxx 2.4–2.6 are at schema 39** (2.3 is at
   32).
@@ -1335,6 +1377,7 @@ DROP INDEX IF EXISTS idx_track_locations_audio_digest;
 ALTER TABLE track_locations DROP COLUMN audio_digest_version;
 ALTER TABLE track_locations DROP COLUMN audio_digest;
 ALTER TABLE library DROP COLUMN tuning_frequency_hz;  -- revision 40, from main
+DELETE FROM settings WHERE name LIKE 'mixxx.audio\_digest.%' ESCAPE '\';
 UPDATE settings SET value = '39'
  WHERE name IN ('mixxx.schema.version', 'mixxx.schema.last_used_version');
 COMMIT;
@@ -1396,7 +1439,7 @@ As of commit `c639375e5b`:
 | Command-line options (pattern: `--enable-legacy-vumeter`) | `src/util/cmdlineargs.cpp:244`, `:472`; `src/util/cmdlineargs.h` |
 | Schema init with a target revision | `src/database/mixxxdb.cpp:74`; called at `src/coreservices.cpp:829`, `src/preferences/upgrade.cpp:536` |
 | Rescan on startup / `--rescan-library` | `src/coreservices.cpp:679`, `src/library/library_prefs.cpp:16` |
-| Analyzer worker loop | `src/analyzer/analyzerthread.cpp:90` |
+| Hashing at scan end (T1, F) | `LibraryScanner::computeAudioDigestsOfAddedTracks()`, `computeAudioDigestsOfExistingTracks()` in `src/library/scanner/libraryscanner.cpp` |
 | MP3: first frame always skipped (comment / code) | `src/sources/soundsourcemp3.cpp:265–273` / `:312–345`; commit `e7236a46cd` (PR #11168) |
 | AAC fixed decoder delay | `src/sources/soundsourceffmpeg.cpp:46` |
 | Metadata re-import modes | `src/sources/soundsourceproxy.h:131` |
