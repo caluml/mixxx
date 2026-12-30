@@ -8,12 +8,14 @@
 #include <QString>
 #include <QtSql/QSqlQuery>
 #include <memory>
+#include <optional>
 
 #include "library/dao/dao.h"
 #include "library/relocatedtrack.h"
 #include "preferences/usersettings.h"
 #include "track/globaltrackcache.h"
 #include "util/class.h"
+#include "util/db/dbid.h"
 
 class SqlTransaction;
 class PlaylistDAO;
@@ -80,6 +82,37 @@ class TrackDAO : public QObject, public virtual DAO, public virtual GlobalTrackC
 
     // Only used by friend class TrackCollection, but public for testing!
     bool saveTrack(Track* pTrack) const;
+
+    // > AI-generated text — start. Written by an AI agent (Claude); review before reuse.
+    // The following functions require MixxxDb::kAudioDigestSchemaVersion,
+    // i.e. --enable-audio-hashing.
+
+    struct StoredAudioDigest {
+        /// Empty if the digest could not be computed with this version,
+        /// e.g. for unsupported or corrupt files.
+        QByteArray digest;
+        int version;
+    };
+
+    struct TrackLocationWithoutAudioDigest {
+        DbId locationId;
+        QString location;
+    };
+
+    bool setAudioDigest(
+            DbId locationId,
+            const QByteArray& digest,
+            int version) const;
+
+    std::optional<StoredAudioDigest> getAudioDigest(DbId locationId) const;
+
+    bool hasMissingTracksWithAudioDigest(int version) const;
+
+    /// Includes locations with a digest of an older version.
+    QList<TrackLocationWithoutAudioDigest> getTrackLocationsWithoutAudioDigest(
+            int version,
+            int limit) const;
+    // > AI-generated text — end.
 
     /// Update the play counter properties according to the corresponding
     /// aggregated properties obtained from the played history.

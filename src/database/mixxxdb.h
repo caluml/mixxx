@@ -13,6 +13,14 @@ class MixxxDb : public QObject {
 
     static const int kRequiredSchemaVersion;
 
+    // > AI-generated code — start. Written by an AI agent (Claude); review before reuse.
+    static const int kAudioDigestSchemaVersion;
+
+    static int requiredSchemaVersion(bool enableAudioHashing) {
+        return enableAudioHashing ? kAudioDigestSchemaVersion : kRequiredSchemaVersion;
+    }
+    // > AI-generated code — end.
+
     static bool initDatabaseSchema(
             const QSqlDatabase& database,
             int schemaVersion = kRequiredSchemaVersion,

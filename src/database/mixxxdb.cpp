@@ -16,6 +16,9 @@ const QString MixxxDb::kDefaultSchemaFile(":/schema.xml");
 //static
 const int MixxxDb::kRequiredSchemaVersion = 40;
 
+// static
+const int MixxxDb::kAudioDigestSchemaVersion = 41;
+
 namespace {
 
 const mixxx::Logger kLogger("MixxxDb");

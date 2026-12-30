@@ -1,6 +1,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "database/mixxxdb.h"
 #include "test/librarytest.h"
 #include "track/globaltrackcache.h"
 #include "track/track.h"
@@ -130,6 +131,86 @@ TEST_F(TrackDAOTest, detectMovedTracksUsesEachAddedTrackOnlyOnce) {
     EXPECT_THAT(trackDAO.getAllTrackLocations(),
             UnorderedElementsAre(addedFile.location(), stillMissingLocation));
 }
+
+// > AI-generated code — start. Written by an AI agent (Claude); review before reuse.
+TEST_F(TrackDAOTest, audioDigestHelpers) {
+    ASSERT_TRUE(MixxxDb::initDatabaseSchema(
+            dbConnection(), MixxxDb::kAudioDigestSchemaVersion));
+
+    TrackDAO& trackDAO = internalCollection()->getTrackDAO();
+    const QDir dir(QDir::tempPath() + QStringLiteral("/audio_digest"));
+    const mixxx::FileInfo fileA(dir, QStringLiteral("a.mp3"));
+    const mixxx::FileInfo fileB(dir, QStringLiteral("b.mp3"));
+    const mixxx::FileInfo missingFile(dir, QStringLiteral("missing.mp3"));
+    for (const auto& fileInfo : {fileA, fileB, missingFile}) {
+        TrackPointer pTrack = Track::newTemporary(mixxx::FileAccess(fileInfo));
+        pTrack->setDuration(120);
+        ASSERT_TRUE(internalCollection()->addTrack(pTrack, false).isValid());
+    }
+
+    QSqlQuery query(dbConnection());
+    ASSERT_TRUE(query.prepare(
+            "UPDATE track_locations SET fs_deleted=1 WHERE location=:location"));
+    query.bindValue(":location", missingFile.location());
+    ASSERT_TRUE(query.exec());
+
+    const auto locationId = [&](const mixxx::FileInfo& fileInfo) {
+        QSqlQuery idQuery(dbConnection());
+        idQuery.prepare("SELECT id FROM track_locations WHERE location=:location");
+        idQuery.bindValue(":location", fileInfo.location());
+        EXPECT_TRUE(idQuery.exec() && idQuery.next());
+        return DbId(idQuery.value(0));
+    };
+    const DbId idA = locationId(fileA);
+    const DbId idB = locationId(fileB);
+    const DbId idMissing = locationId(missingFile);
+    ASSERT_TRUE(idA.isValid() && idB.isValid() && idMissing.isValid());
+    ASSERT_LT(idA, idB);
+
+    constexpr int kVersion = 1;
+    const QByteArray digest = QByteArray::fromHex("00112233445566778899aabbccddeeff");
+
+    EXPECT_FALSE(trackDAO.getAudioDigest(idA));
+    auto pending = trackDAO.getTrackLocationsWithoutAudioDigest(kVersion, 10);
+    ASSERT_EQ(2, pending.size());
+    EXPECT_EQ(idA, pending[0].locationId);
+    EXPECT_EQ(fileA.location(), pending[0].location);
+    EXPECT_EQ(idB, pending[1].locationId);
+    EXPECT_EQ(fileB.location(), pending[1].location);
+    pending = trackDAO.getTrackLocationsWithoutAudioDigest(kVersion, 1);
+    ASSERT_EQ(1, pending.size());
+    EXPECT_EQ(idA, pending[0].locationId);
+
+    EXPECT_TRUE(trackDAO.setAudioDigest(idA, digest, kVersion));
+    auto stored = trackDAO.getAudioDigest(idA);
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(digest, stored->digest);
+    EXPECT_EQ(kVersion, stored->version);
+
+    EXPECT_TRUE(trackDAO.setAudioDigest(idB, QByteArray(), kVersion));
+    stored = trackDAO.getAudioDigest(idB);
+    ASSERT_TRUE(stored);
+    EXPECT_TRUE(stored->digest.isEmpty());
+    EXPECT_EQ(kVersion, stored->version);
+    ASSERT_TRUE(query.prepare("SELECT audio_digest IS NULL FROM track_locations WHERE id=:id"));
+    query.bindValue(":id", idB.toVariant());
+    ASSERT_TRUE(query.exec() && query.next());
+    EXPECT_TRUE(query.value(0).toBool());
+
+    EXPECT_TRUE(trackDAO.getTrackLocationsWithoutAudioDigest(kVersion, 10).isEmpty());
+    EXPECT_EQ(2, trackDAO.getTrackLocationsWithoutAudioDigest(kVersion + 1, 10).size());
+
+    EXPECT_FALSE(trackDAO.hasMissingTracksWithAudioDigest(kVersion));
+    EXPECT_TRUE(trackDAO.setAudioDigest(idMissing, QByteArray(), kVersion));
+    EXPECT_FALSE(trackDAO.hasMissingTracksWithAudioDigest(kVersion));
+    EXPECT_TRUE(trackDAO.setAudioDigest(idMissing, digest, kVersion));
+    EXPECT_TRUE(trackDAO.hasMissingTracksWithAudioDigest(kVersion));
+    EXPECT_FALSE(trackDAO.hasMissingTracksWithAudioDigest(kVersion + 1));
+
+    EXPECT_FALSE(trackDAO.setAudioDigest(DbId(QVariant(9999)), digest, kVersion));
+    EXPECT_FALSE(trackDAO.getAudioDigest(DbId(QVariant(9999))));
+}
+// > AI-generated code — end.
 
 // Regression test for the bug where a BPM-locked track without a beatgrid
 // loses its lock when reloaded from the database.

@@ -67,6 +67,9 @@ class CmdlineArgs final {
     bool getUseLegacySpinny() const {
         return m_useLegacySpinny;
     }
+    bool getEnableAudioHashing() const {
+        return m_enableAudioHashing;
+    }
     bool getDebugAssertBreak() const { return m_debugAssertBreak; }
     bool getSettingsPathSet() const { return m_settingsPathSet; }
     mixxx::LogLevel getLogLevel() const { return m_logLevel; }
@@ -125,6 +128,7 @@ class CmdlineArgs final {
     bool m_safeMode;
     bool m_useLegacyVuMeter;
     bool m_useLegacySpinny;
+    bool m_enableAudioHashing;
     bool m_debugAssertBreak;
     bool m_settingsPathSet; // has --settingsPath been set on command line ?
     double m_scaleFactor;

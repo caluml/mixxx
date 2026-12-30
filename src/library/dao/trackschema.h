@@ -62,6 +62,9 @@ const QString TRACKLOCATIONSTABLE_DIRECTORY = QStringLiteral("directory");
 const QString TRACKLOCATIONSTABLE_FILESIZE = QStringLiteral("filesize");
 const QString TRACKLOCATIONSTABLE_FSDELETED = QStringLiteral("fs_deleted");
 const QString TRACKLOCATIONSTABLE_NEEDSVERIFICATION = QStringLiteral("needs_verification");
+// Only with MixxxDb::kAudioDigestSchemaVersion
+const QString TRACKLOCATIONSTABLE_AUDIODIGEST = QStringLiteral("audio_digest");
+const QString TRACKLOCATIONSTABLE_AUDIODIGESTVERSION = QStringLiteral("audio_digest_version");
 
 const QString TRACK_ID = QStringLiteral("track_id");
 const QString LOCATION_ID = QStringLiteral("location_id");

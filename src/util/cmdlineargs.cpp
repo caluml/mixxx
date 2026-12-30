@@ -62,6 +62,7 @@ CmdlineArgs::CmdlineArgs()
           m_safeMode(false),
           m_useLegacyVuMeter(false),
           m_useLegacySpinny(false),
+          m_enableAudioHashing(false),
           m_debugAssertBreak(false),
           m_settingsPathSet(false),
           m_scaleFactor(1.0),
@@ -252,6 +253,15 @@ bool CmdlineArgs::parse(const QStringList& arguments, CmdlineArgs::ParseMode mod
                                       "Use legacy spinny")
                             : QString());
     parser.addOption(enableLegacySpinny);
+
+    const QCommandLineOption enableAudioHashing(QStringLiteral("enable-audio-hashing"),
+            forUserFeedback ? QCoreApplication::translate("CmdlineArgs",
+                                      "[Experimental] Compute a checksum of the audio "
+                                      "data of each track to recognize files that have "
+                                      "been renamed or moved. Upgrades the library "
+                                      "database on first use.")
+                            : QString());
+    parser.addOption(enableAudioHashing);
 
     const QCommandLineOption controllerDebug(QStringLiteral("controller-debug"),
             forUserFeedback ? QCoreApplication::translate("CmdlineArgs",
@@ -471,6 +481,7 @@ bool CmdlineArgs::parse(const QStringList& arguments, CmdlineArgs::ParseMode mod
 
     m_useLegacyVuMeter = parser.isSet(enableLegacyVuMeter);
     m_useLegacySpinny = parser.isSet(enableLegacySpinny);
+    m_enableAudioHashing = parser.isSet(enableAudioHashing);
     m_controllerDebug = parser.isSet(controllerDebug) || parser.isSet(controllerDebugDeprecated);
     m_controllerPreviewScreens = parser.isSet(controllerPreviewScreens);
     m_controllerAbortOnWarning = parser.isSet(controllerAbortOnWarning);

@@ -2062,6 +2062,94 @@ bool TrackDAO::detectMovedTracks(
     return true;
 }
 
+// > AI-generated code — start. Written by an AI agent (Claude); review before reuse.
+
+bool TrackDAO::setAudioDigest(
+        DbId locationId,
+        const QByteArray& digest,
+        int version) const {
+    VERIFY_OR_DEBUG_ASSERT(locationId.isValid()) {
+        return false;
+    }
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+            "UPDATE track_locations "
+            "SET audio_digest=:digest, audio_digest_version=:version "
+            "WHERE id=:id"));
+    query.bindValue(":digest", digest.isEmpty() ? QVariant() : QVariant(digest));
+    query.bindValue(":version", version);
+    query.bindValue(":id", locationId.toVariant());
+    if (!query.exec()) {
+        LOG_FAILED_QUERY(query);
+        return false;
+    }
+    return query.numRowsAffected() == 1;
+}
+
+std::optional<TrackDAO::StoredAudioDigest> TrackDAO::getAudioDigest(
+        DbId locationId) const {
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+            "SELECT audio_digest, audio_digest_version "
+            "FROM track_locations WHERE id=:id"));
+    query.bindValue(":id", locationId.toVariant());
+    if (!query.exec()) {
+        LOG_FAILED_QUERY(query);
+        return std::nullopt;
+    }
+    if (!query.next()) {
+        return std::nullopt;
+    }
+    const QVariant version = query.value(1);
+    if (version.isNull()) {
+        return std::nullopt;
+    }
+    return StoredAudioDigest{query.value(0).toByteArray(), version.toInt()};
+}
+
+bool TrackDAO::hasMissingTracksWithAudioDigest(int version) const {
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+            "SELECT 1 FROM track_locations "
+            "INNER JOIN library ON library.location=track_locations.id "
+            "WHERE fs_deleted=1 AND audio_digest IS NOT NULL "
+            "AND audio_digest_version=:version "
+            "LIMIT 1"));
+    query.bindValue(":version", version);
+    if (!query.exec()) {
+        LOG_FAILED_QUERY(query);
+        return false;
+    }
+    return query.next();
+}
+
+QList<TrackDAO::TrackLocationWithoutAudioDigest>
+TrackDAO::getTrackLocationsWithoutAudioDigest(int version, int limit) const {
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+            "SELECT track_locations.id, track_locations.location "
+            "FROM track_locations "
+            "INNER JOIN library ON library.location=track_locations.id "
+            "WHERE fs_deleted=0 AND (audio_digest_version IS NULL "
+            "OR audio_digest_version<:version) "
+            "ORDER BY track_locations.id LIMIT :limit"));
+    query.bindValue(":version", version);
+    query.bindValue(":limit", limit);
+    if (!query.exec()) {
+        LOG_FAILED_QUERY(query);
+        return {};
+    }
+    QList<TrackLocationWithoutAudioDigest> locations;
+    while (query.next()) {
+        locations.append(TrackLocationWithoutAudioDigest{
+                DbId(query.value(0)),
+                query.value(1).toString()});
+    }
+    return locations;
+}
+
+// > AI-generated code — end.
+
 bool TrackDAO::verifyRemainingTracks(
         const QList<mixxx::FileInfo>& libraryRootDirs,
         volatile const bool* pCancel) {

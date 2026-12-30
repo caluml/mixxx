@@ -825,8 +825,12 @@ bool CoreServices::initializeDatabase() {
         return false;
     }
 
+    const bool enableAudioHashing = m_cmdlineArgs.getEnableAudioHashing();
+    kLogger.info() << "Audio hashing is"
+                   << (enableAudioHashing ? "enabled" : "disabled");
     kLogger.info() << "Initializing or upgrading database schema";
-    return MixxxDb::initDatabaseSchema(dbConnection);
+    return MixxxDb::initDatabaseSchema(dbConnection,
+            MixxxDb::requiredSchemaVersion(enableAudioHashing));
 }
 
 std::shared_ptr<QDialog> CoreServices::makeDlgPreferences(

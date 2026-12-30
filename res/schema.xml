@@ -593,4 +593,23 @@ reapplying those migrations.
       ALTER TABLE library ADD COLUMN tuning_frequency_hz FLOAT DEFAULT 0.0;
     </sql>
   </revision>
+  <revision version="41" min_compatible="3">
+    <!-- AI-generated text — start. Written by an AI agent (Claude); review before reuse. -->
+    <!-- Only applied with the command line option enable-audio-hashing,
+         see MixxxDb::requiredSchemaVersion(). -->
+    <description>
+      Add a checksum of the encoded audio data (tags excluded) to each track
+      location. It does not change when a file is renamed, moved or re-tagged,
+      and is used to re-link renamed/moved files.
+      audio_digest_version NULL: not computed yet.
+      audio_digest NULL with a version: not computable (unsupported/corrupt).
+    </description>
+    <sql>
+      ALTER TABLE track_locations ADD COLUMN audio_digest BLOB DEFAULT NULL;
+      ALTER TABLE track_locations ADD COLUMN audio_digest_version INTEGER DEFAULT NULL;
+      CREATE INDEX IF NOT EXISTS idx_track_locations_audio_digest
+          ON track_locations (audio_digest);
+    </sql>
+    <!-- AI-generated text — end. -->
+  </revision>
 </schema>
