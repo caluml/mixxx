@@ -806,6 +806,160 @@ bool digestOgg(const Reader& reader,
     return true;
 }
 
+// Raw AAC (ADTS) and AC-3/E-AC-3 have no magic bytes, so a stream is only
+// accepted if it starts with a valid frame header that is followed by a second
+// one, or by the end of the audio. Otherwise any file with such a suffix, e.g.
+// text, would get a digest.
+constexpr qint64 kMaxAdtsFrameSize = 8191;
+constexpr qint64 kMaxAc3FrameSize = 4096;
+
+std::optional<qint64> adtsFrameSize(QByteArrayView data, qsizetype pos) {
+    constexpr qsizetype kHeaderSize = 7;
+    if (pos < 0 || pos + kHeaderSize > data.size()) {
+        return std::nullopt;
+    }
+    const auto byte = [data, pos](int i) {
+        return static_cast<quint8>(data[pos + i]);
+    };
+    // 12-bit sync word, layer 0
+    if (byte(0) != 0xFF || (byte(1) & 0xF6) != 0xF0) {
+        return std::nullopt;
+    }
+    const int samplingFrequencyIndex = (byte(2) >> 2) & 0x0F;
+    if (samplingFrequencyIndex > 12) {
+        return std::nullopt;
+    }
+    const qint64 frameSize = ((byte(3) & 0x03) << 11) | (byte(4) << 3) | (byte(5) >> 5);
+    const qint64 headerSize = (byte(1) & 0x01) ? kHeaderSize : kHeaderSize + 2;
+    if (frameSize <= headerSize) {
+        return std::nullopt;
+    }
+    return frameSize;
+}
+
+std::optional<qint64> ac3FrameSize(QByteArrayView data, qsizetype pos) {
+    constexpr qsizetype kHeaderSize = 6;
+    if (pos < 0 || pos + kHeaderSize > data.size()) {
+        return std::nullopt;
+    }
+    const auto byte = [data, pos](int i) {
+        return static_cast<quint8>(data[pos + i]);
+    };
+    if (byte(0) != 0x0B || byte(1) != 0x77) {
+        return std::nullopt;
+    }
+    const int bsid = byte(5) >> 3;
+    if (bsid <= 10) {
+        // AC-3: 16-bit words per frame by bit rate and sample rate (48, 44.1
+        // and 32 kHz), ATSC A/52 table 5.18
+        constexpr int kFrameWords[19][3] = {{64, 69, 96},
+                {80, 87, 120},
+                {96, 104, 144},
+                {112, 121, 168},
+                {128, 139, 192},
+                {160, 174, 240},
+                {192, 208, 288},
+                {224, 243, 336},
+                {256, 278, 384},
+                {320, 348, 480},
+                {384, 417, 576},
+                {448, 487, 672},
+                {512, 557, 768},
+                {640, 696, 960},
+                {768, 835, 1152},
+                {896, 975, 1344},
+                {1024, 1114, 1536},
+                {1152, 1253, 1728},
+                {1280, 1393, 1920}};
+        const int fscod = byte(4) >> 6;
+        const int frmsizecod = byte(4) & 0x3F;
+        if (fscod == 3 || frmsizecod > 37) {
+            return std::nullopt;
+        }
+        int words = kFrameWords[frmsizecod / 2][fscod];
+        if (fscod == 1 && (frmsizecod & 1)) {
+            ++words;
+        }
+        return 2 * qint64{words};
+    }
+    if (bsid <= 16) {
+        // E-AC-3
+        const qint64 frmsiz = ((byte(2) & 0x07) << 8) | byte(3);
+        return 2 * (frmsiz + 1);
+    }
+    return std::nullopt;
+}
+
+template<typename FrameSize>
+bool startsWithFrames(const Reader& reader,
+        qint64 begin,
+        qint64 end,
+        qint64 maxFrameSize,
+        FrameSize frameSize) {
+    const auto buffer = reader.read(begin, std::min(end - begin, 2 * maxFrameSize));
+    if (!buffer) {
+        return false;
+    }
+    const QByteArrayView data(*buffer);
+    const auto firstFrameSize = frameSize(data, 0);
+    if (!firstFrameSize) {
+        return false;
+    }
+    return begin + *firstFrameSize == end || frameSize(data, *firstFrameSize).has_value();
+}
+
+bool hasModSignature(const Reader& reader) {
+    const auto tag = reader.read(1080, 4);
+    if (!tag) {
+        return false;
+    }
+    const QByteArrayView view(*tag);
+    for (const char* known : {"M.K.",
+                 "M!K!",
+                 "M&K!",
+                 "N.T.",
+                 "FLT4",
+                 "FLT8",
+                 "CD81",
+                 "OKTA",
+                 "OCTA"}) {
+        if (view == QByteArrayView(known)) {
+            return true;
+        }
+    }
+    const auto isDigit = [](char c) {
+        return c >= '0' && c <= '9';
+    };
+    // "6CHN", "16CH", "32CN"
+    return (isDigit(view[0]) && view.sliced(1) == QByteArrayView("CHN")) ||
+            (isDigit(view[0]) && isDigit(view[1]) &&
+                    (view.sliced(2) == QByteArrayView("CH") ||
+                            view.sliced(2) == QByteArrayView("CN")));
+}
+
+bool hasModuleSignature(const Reader& reader, const QString& suffix) {
+    if (suffix == QLatin1String("mod")) {
+        return hasModSignature(reader);
+    }
+    if (suffix == QLatin1String("xm")) {
+        return reader.matches(0, "Extended Module: ");
+    }
+    if (suffix == QLatin1String("it")) {
+        return reader.matches(0, "IMPM");
+    }
+    if (suffix == QLatin1String("s3m")) {
+        return reader.matches(44, "SCRM");
+    }
+    if (suffix == QLatin1String("stm")) {
+        // End-of-text marker and file type "module"
+        return reader.matches(28, "\x1A\x02");
+    }
+    if (suffix == QLatin1String("okt")) {
+        return reader.matches(0, "OKTASONG");
+    }
+    return false;
+}
+
 bool hasSuffix(const QString& suffix, std::initializer_list<QLatin1String> suffixes) {
     return std::any_of(suffixes.begin(), suffixes.end(), [&suffix](QLatin1String s) {
         return suffix == s;
@@ -842,14 +996,18 @@ std::optional<QByteArray> computeAudioDigest(
         } else if (reader.matches(begin, "OggS")) {
             ok = digestOgg(reader, begin, &hash, pCancel);
         } else if (reader.matches(begin, "wvpk") || reader.matches(begin, "MPCK") ||
-                reader.matches(begin, "MP+") ||
-                hasSuffix(suffix,
-                        {QLatin1String("aac"),
-                                QLatin1String("ac3"),
-                                QLatin1String("mpc"),
-                                QLatin1String("wv")})) {
+                reader.matches(begin, "MP+")) {
             const qint64 end = stripTrailingTags(reader, begin);
             ok = end > begin && hash.addSection("audi", reader, begin, end, pCancel);
+        } else if (hasSuffix(suffix, {QLatin1String("aac"), QLatin1String("adts")})) {
+            const qint64 end = stripTrailingTags(reader, begin);
+            ok = (reader.matches(begin, "ADIF") ||
+                         startsWithFrames(reader, begin, end, kMaxAdtsFrameSize, adtsFrameSize)) &&
+                    hash.addSection("audi", reader, begin, end, pCancel);
+        } else if (hasSuffix(suffix, {QLatin1String("ac3")})) {
+            const qint64 end = stripTrailingTags(reader, begin);
+            ok = startsWithFrames(reader, begin, end, kMaxAc3FrameSize, ac3FrameSize) &&
+                    hash.addSection("audi", reader, begin, end, pCancel);
         } else if (hasSuffix(suffix, {QLatin1String("mp3"), QLatin1String("mp2")})) {
             const qint64 end = stripTrailingTags(reader, begin);
             const auto firstFrame = findFirstMpegFrame(reader, begin, end, pCancel);
@@ -861,7 +1019,8 @@ std::optional<QByteArray> computeAudioDigest(
                                    QLatin1String("stm"),
                                    QLatin1String("xm"),
                                    QLatin1String("okt")})) {
-            ok = reader.size() > 0 && hash.addSection("file", reader, 0, reader.size(), pCancel);
+            ok = hasModuleSignature(reader, suffix) &&
+                    hash.addSection("file", reader, 0, reader.size(), pCancel);
         }
     }
     if (!ok || isCanceled(pCancel)) {

@@ -5,6 +5,8 @@
 #include <QFile>
 #include <QTemporaryDir>
 #include <QtEndian>
+#include <algorithm>
+#include <random>
 
 #include "sources/metadatasourcetaglib.h"
 #include "test/mixxxtest.h"
@@ -68,6 +70,80 @@ bool writeFile(const QString& filePath, const QByteArray& data) {
     QFile file(filePath);
     return file.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
             file.write(data) == data.size();
+}
+
+QByteArray pseudoRandomBytes(qsizetype size, std::uint32_t seed) {
+    std::mt19937 generator(seed);
+    std::uniform_int_distribution<int> byteValue(0, 255);
+    QByteArray bytes(size, Qt::Uninitialized);
+    for (auto& byte : bytes) {
+        byte = static_cast<char>(byteValue(generator));
+    }
+    return bytes;
+}
+
+const char* const kAudioSuffixes[] = {"mp3",
+        "mp2",
+        "flac",
+        "ogg",
+        "opus",
+        "wav",
+        "aiff",
+        "caf",
+        "wma",
+        "m4a",
+        "mp4",
+        "aac",
+        "adts",
+        "ac3",
+        "mpc",
+        "wv",
+        "mod",
+        "it",
+        "s3m",
+        "stm",
+        "xm",
+        "okt"};
+
+// MPEG-4 AAC LC, 44.1 kHz, stereo, no CRC
+QByteArray adtsFrame(int size) {
+    QByteArray frame(size, '\x55');
+    frame[0] = '\xFF';
+    frame[1] = '\xF1';
+    frame[2] = '\x50';
+    frame[3] = static_cast<char>(0x80 | ((size >> 11) & 0x03));
+    frame[4] = static_cast<char>((size >> 3) & 0xFF);
+    frame[5] = static_cast<char>(((size & 0x07) << 5) | 0x1F);
+    frame[6] = '\xFC';
+    return frame;
+}
+
+// 48 kHz, 32 kbit/s: 64 words
+QByteArray ac3Frame() {
+    QByteArray frame(128, '\x55');
+    frame[0] = '\x0B';
+    frame[1] = '\x77';
+    frame[4] = '\x00';
+    frame[5] = static_cast<char>(8 << 3);
+    return frame;
+}
+
+// frmsiz 63: 64 words
+QByteArray eac3Frame() {
+    QByteArray frame(128, '\x55');
+    frame[0] = '\x0B';
+    frame[1] = '\x77';
+    frame[2] = '\x00';
+    frame[3] = '\x3F';
+    frame[5] = static_cast<char>(16 << 3);
+    return frame;
+}
+
+QByteArray withSignature(qsizetype offset, QByteArrayView signature) {
+    QByteArray data(offset, '\0');
+    data.append(signature);
+    data.append(QByteArray(256, '\x55'));
+    return data;
 }
 
 QByteArray syncsafe(quint32 value) {
@@ -330,6 +406,96 @@ TEST_F(AudioDigestTest, truncatedFilesAreHandled) {
             EXPECT_EQ(digest, mixxx::computeAudioDigest(filePath))
                     << file.fileName << " truncated to " << size;
         }
+    }
+}
+
+TEST_F(AudioDigestTest, textWithAudioSuffixes) {
+    const QByteArray text("Wed Dec 30 12:41:47 GMT 2026\n");
+    for (const char* suffix : kAudioSuffixes) {
+        const QString filePath = m_tempDir.filePath(
+                QStringLiteral("date.") + QLatin1String(suffix));
+        ASSERT_TRUE(writeFile(filePath, text));
+        EXPECT_FALSE(mixxx::computeAudioDigest(filePath)) << suffix;
+    }
+}
+
+TEST_F(AudioDigestTest, formatsWithoutReferenceFiles) {
+    const struct {
+        const char* fileName;
+        QByteArray data;
+        bool hasDigest;
+    } cases[] = {
+            {"two-frames.aac", adtsFrame(100) + adtsFrame(120), true},
+            {"one-frame.aac", adtsFrame(100), true},
+            {"two-frames.adts", adtsFrame(100) + adtsFrame(120), true},
+            {"adif.aac", withSignature(0, "ADIF"), true},
+            {"frame-then-text.aac", adtsFrame(100) + QByteArray(100, 'x'), false},
+            {"bad-size.aac", adtsFrame(100).left(50) + adtsFrame(100), false},
+            {"two-frames.ac3", ac3Frame() + ac3Frame(), true},
+            {"two-frames-eac3.ac3", eac3Frame() + eac3Frame(), true},
+            {"frame-then-text.ac3", ac3Frame() + QByteArray(128, 'x'), false},
+            {"sv8.mpc", withSignature(0, "MPCK"), true},
+            {"sv7.mpc", withSignature(0, "MP+"), true},
+            {"no-magic.mpc", withSignature(0, "XXXX"), false},
+            {"no-magic.wv", withSignature(0, "XXXX"), false},
+            {"m.k.mod", withSignature(1080, "M.K."), true},
+            {"8chn.mod", withSignature(1080, "8CHN"), true},
+            {"16ch.mod", withSignature(1080, "16CH"), true},
+            {"no-tag.mod", withSignature(1080, "ABCD"), false},
+            {"module.xm", withSignature(0, "Extended Module: "), true},
+            {"module.it", withSignature(0, "IMPM"), true},
+            {"module.s3m", withSignature(44, "SCRM"), true},
+            {"module.stm", withSignature(28, QByteArrayView("\x1A\x02", 2)), true},
+            {"song.stm", withSignature(28, QByteArrayView("\x1A\x01", 2)), false},
+            {"module.okt", withSignature(0, "OKTASONG"), true},
+            {"xm-as.it", withSignature(0, "Extended Module: "), false},
+    };
+    for (const auto& testCase : cases) {
+        const QString filePath = m_tempDir.filePath(QString::fromLatin1(testCase.fileName));
+        ASSERT_TRUE(writeFile(filePath, testCase.data));
+        EXPECT_EQ(testCase.hasDigest, mixxx::computeAudioDigest(filePath).has_value())
+                << testCase.fileName;
+    }
+}
+
+TEST_F(AudioDigestTest, garbageIsHandled) {
+    // Must neither crash nor hang, and must be deterministic. Random data may
+    // happen to look like MPEG frames, so a digest isn't ruled out.
+    const QByteArray garbage = pseudoRandomBytes(64 * 1024, 1);
+    for (const char* suffix : kAudioSuffixes) {
+        const QString filePath = m_tempDir.filePath(
+                QStringLiteral("garbage.") + QLatin1String(suffix));
+        ASSERT_TRUE(writeFile(filePath, garbage));
+        const auto digest = mixxx::computeAudioDigest(filePath);
+        EXPECT_EQ(digest, mixxx::computeAudioDigest(filePath)) << suffix;
+    }
+
+    for (const auto& file : kReferenceFiles) {
+        const QByteArray original = readFile(testFilePath(file.fileName));
+        ASSERT_LT(file.audioOffset, original.size()) << file.fileName;
+        const QString filePath = m_tempDir.filePath(
+                QStringLiteral("corrupt.") + suffixOf(file.fileName));
+
+        // Valid headers, followed by garbage
+        const QByteArray garbageAudio = original.left(file.audioOffset) +
+                pseudoRandomBytes(original.size() - file.audioOffset, 2);
+        ASSERT_TRUE(writeFile(filePath, garbageAudio));
+        auto digest = mixxx::computeAudioDigest(filePath);
+        EXPECT_EQ(digest, mixxx::computeAudioDigest(filePath))
+                << file.fileName << " with garbage audio";
+
+        // Garbage headers after the magic bytes
+        constexpr qsizetype kMagicSize = 12;
+        const qsizetype headerEnd = std::min<qsizetype>(file.audioOffset, 64 * 1024);
+        ASSERT_GT(headerEnd, kMagicSize) << file.fileName;
+        QByteArray garbageHeaders = original;
+        garbageHeaders.replace(kMagicSize,
+                headerEnd - kMagicSize,
+                pseudoRandomBytes(headerEnd - kMagicSize, 3));
+        ASSERT_TRUE(writeFile(filePath, garbageHeaders));
+        digest = mixxx::computeAudioDigest(filePath);
+        EXPECT_EQ(digest, mixxx::computeAudioDigest(filePath))
+                << file.fileName << " with garbage headers";
     }
 }
 
