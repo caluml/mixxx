@@ -176,6 +176,7 @@ class TrackDAO : public QObject, public virtual DAO, public virtual GlobalTrackC
     FRIEND_TEST(TrackDAOTest, markTrackLocationsAsVerifiedRecoversPresentFilesOnly);
 
     QString findLastTimeAddedToHistory(TrackId trackId) const;
+    void relocateCachedTracks(const QList<RelocatedTrack>& relocatedTracks);
 
     bool relocateMissingTrack(
             TrackId oldTrackId,

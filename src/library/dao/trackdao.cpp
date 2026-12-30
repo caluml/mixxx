@@ -400,6 +400,14 @@ void TrackDAO::slotDatabaseTracksRelocated(const QList<RelocatedTrack>& relocate
     }
     DEBUG_ASSERT(removedTrackIds.size() <= changedTrackIds.size());
     DEBUG_ASSERT(!removedTrackIds.intersects(changedTrackIds));
+    relocateCachedTracks(relocatedTracks);
+    kLogger.info()
+            << "Notifying the library of"
+            << relocatedTracks.size()
+            << "relocated track(s): changed"
+            << changedTrackIds
+            << "removed"
+            << removedTrackIds;
     if (!removedTrackIds.isEmpty()) {
         emit tracksRemoved(removedTrackIds);
     }
@@ -407,6 +415,38 @@ void TrackDAO::slotDatabaseTracksRelocated(const QList<RelocatedTrack>& relocate
         emit tracksChanged(changedTrackIds);
     }
 }
+
+// > AI-generated code — start. Written by an AI agent (Claude); review before reuse.
+void TrackDAO::relocateCachedTracks(const QList<RelocatedTrack>& relocatedTracks) {
+    // The database can't be asked for the new locations: the scanner emits
+    // them before committing its transaction.
+    // The pointers must outlive the cache locker: releasing the last
+    // reference while it is locked would deadlock.
+    QList<TrackPointer> relocatedCachedTracks;
+    GlobalTrackCacheLocker cacheLocker;
+    for (const auto& relocatedTrack : relocatedTracks) {
+        const TrackRef trackRef = relocatedTrack.updatedTrackRef();
+        TrackPointer pTrack = cacheLocker.lookupTrackById(trackRef.getId());
+        if (!pTrack) {
+            continue;
+        }
+        kLogger.info()
+                << "Relocating cached track"
+                << trackRef.getId()
+                << "from"
+                << pTrack->getLocation()
+                << "to"
+                << trackRef.getLocation();
+        pTrack->relocate(mixxx::FileAccess(mixxx::FileInfo(trackRef.getLocation())));
+        relocatedCachedTracks.append(std::move(pTrack));
+    }
+    if (!relocatedCachedTracks.isEmpty()) {
+        // Re-index the cache by the new canonical locations
+        cacheLocker.relocateCachedTracks(nullptr);
+    }
+    cacheLocker.unlockCache();
+}
+// > AI-generated code — end.
 
 void TrackDAO::addTracksPrepare() {
     if (m_pQueryLibraryInsert || m_pQueryTrackLocationInsert ||
