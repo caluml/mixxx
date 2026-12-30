@@ -430,6 +430,21 @@ ignores, which section 6 tested.
   (e.g. several algorithms). CMRT uses separate tables because it stores much
   richer data: fingerprints, groups and queues.
 
+**Why a separate version column rather than a prefix in the value** (e.g.
+`1:abcd…`):
+
+- **It's the repo's convention.** Every versioned value in the schema has its
+  own version column: `beats` + `beats_version`, `keys` + `keys_version`,
+  `track_analysis.version`. None stores the version inside the value.
+- **The "not computable" state stays simple:** a version without a checksum.
+  A prefix would need a special value such as `1:` that every query must know.
+- **Finding old versions stays cheap.** Re-hashing after a version change needs
+  `audio_digest_version < 2`. With a prefix that becomes string parsing that
+  can't use an index, and text sorts `10:` before `2:`.
+- **The checksum stays a 16-byte `BLOB`**, about half the size of a text value.
+- A prefix's one advantage, that comparing two values also compares their
+  versions, is achieved by matching on both columns.
+
 Size: about 32 bytes plus index per track, so a few MB for 100,000 tracks.
 
 ### 5.4 When checksums are computed
@@ -852,7 +867,9 @@ re-linked automatically, and nothing in the UI changes except that the existing
   - Each one is simple, but all of them must be defensive against corrupt
     files: bounds checks, no endless loops, cancellation.
   - The Python prototype used for this plan covers the same ground in about 400
-    lines, and can serve as an independent reference.
+    lines. It produced the reference values in the tests, but is not part of
+    the branch, so that reviewers don't have to maintain a second
+    implementation.
 - **Tests:**
   - Every file in `src/test/id3-test-data/` gets a checksum, equal to stored
     reference values produced by an independent implementation.
@@ -1086,6 +1103,15 @@ Two optional additions would raise coverage further:
     happens when only one copy is deleted. That changes how Mixxx identifies a
     track, which this plan avoids (4). Related to merging duplicates (step 2.7)
     and to CMRT's grouping of identical masterings.
+12. **A test that runs a real library scan:** would you accept one? Mixxx has
+    none today (`libraryscannertest.cpp` only checks the scanner's states), so
+    the 1.4 tests stop at the DAO level, with checksums written straight into
+    the database. Hashing during the scan (T1) and updating tracks held in
+    memory are only tested by hand. The test would copy files into a temporary
+    library folder, scan, add a cue, rename and re-tag a file, rescan, and
+    check that the track kept its id and cue (8). It needs new test
+    infrastructure: running the scanner thread and waiting for the scan to
+    finish.
 
 ---
 
@@ -1107,7 +1133,9 @@ Two optional additions would raise coverage further:
    `ctest` or the `mixxx-test` binary. Work on feature branches in your fork
    (`origin`) and keep `main` in sync with `upstream`.
 5. **Work order:** phase 1 (1.0 → 1.1 → 1.2 → 1.3 → 1.4), then the phase 2 UI
-   steps that are wanted, then phase 3 extras.
+   steps that are wanted, then phase 3 extras. 1.4 can be developed before
+   1.3: without 1.3 it only re-links files that were added to the library
+   after Mixxx was first started with `--enable-audio-hashing`.
 
 ---
 
