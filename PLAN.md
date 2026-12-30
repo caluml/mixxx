@@ -60,13 +60,25 @@ Tracking issue: [mixxxdj/mixxx#16754](https://github.com/mixxxdj/mixxx/issues/16
   - This isn't extra work overall. Every file has to be hashed before it is
     renamed, or the rename can't be detected, so it's done once, up front.
 - **Hash algorithm: MD5** (decided). Qt's SHA-256 is about 3× slower.
+- **Opt-in with `--enable-audio-hashing`** (decided,
+  [section 5.10](#510-opt-in-the---enable-audio-hashing-command-line-option)).
+  Without this command-line option Mixxx behaves exactly as today: no hashing,
+  no re-linking by checksum, and no schema change.
+- **Renaming or moving files while Mixxx is running is fine**
+  ([section 5.9](#59-renaming-and-moving-files-while-mixxx-is-running)). Mixxx
+  doesn't watch the file system, so nothing happens until the next rescan,
+  which then re-links the files as if Mixxx had been closed. The one gap is a
+  track that is loaded in a deck at the time: the database is re-linked
+  correctly, but the in-memory track keeps the old path until it is unloaded.
+  Step 1.4 fixes that.
 - **Trying it safely** ([section 13](#13-trying-a-test-build-safely-and-reverting-the-database)):
   run a test build with a copy of the settings folder, or back up first.
   Before installing a newer official version, restore the backup or run the
   tested revert script.
 - **Two phases.**
-  - **Phase 1 has no UI changes** and always accepts track moves. Re-links show
-    up in the "N moved track(s) detected" scan summary that already exists.
+  - **Phase 1 has no UI changes** and, when `--enable-audio-hashing` is given,
+    always accepts track moves. Re-links show up in the "N moved track(s)
+    detected" scan summary that already exists.
   - **Phase 2 adds the UI**: settings, finer summaries, a duplicates view,
     optional review before re-linking, and searching a folder for missing tracks.
   - Rough effort, for an experienced Mixxx C++ contributor and excluding review
@@ -527,7 +539,10 @@ explicitly.
 
 **Phase 1: no UI changes, "always accept track moves"**
 
-- Re-linking by checksum is always on, and every match found is applied.
+- Nothing changes unless Mixxx is started with `--enable-audio-hashing`
+  (section 5.10).
+- With that option, re-linking by checksum is on, and every match found is
+  applied.
 - The background fill-in (T3) runs with conservative built-in defaults: low
   priority, one file at a time, paused while a deck is playing.
 - Feedback uses what already exists. The scan summary already shows
@@ -536,19 +551,133 @@ explicitly.
   re-links by checksum simply add to that count.
 - Every re-link (old path → new path) and every duplicate found is written to
   `mixxx.log`, so changes can be audited.
-- Optional: a hidden `mixxx.cfg` key to switch the feature or the background job
-  off for testers. It needs no UI and no translations.
+- The command-line option replaces the hidden `mixxx.cfg` key this plan
+  suggested earlier. It needs no UI and no translations apart from its
+  `--help` text.
 
 **Phase 2: UI** (steps 2.1–2.7 in section 7)
 
 - Preferences: switches for checksum re-linking, the background job, and
-  "pause while playing".
+  "pause while playing". These are only shown, and only take effect, when
+  Mixxx was started with `--enable-audio-hashing` (section 5.10).
 - Scan summary: "N tracks re-linked (M by audio checksum), K duplicates found".
 - Progress for the background job.
 - Optional "review re-links before applying them" instead of always accepting.
 - A duplicates view.
 - "Find missing tracks in a folder…" in *Missing Tracks*.
 - Later: merging duplicates.
+
+### 5.9 Renaming and moving files while Mixxx is running
+
+**Short answer: yes, that's fine, and the next rescan detects the renames and
+moves just as if Mixxx had been closed.** There's one gap, for a track that is
+loaded in a deck at the time. Step 1.4 fixes it.
+
+Verified in the code (commit `c639375e5b`):
+
+- **Mixxx doesn't watch the library folders.** No `QFileSystemWatcher` or
+  similar is used for the library. So renaming a file has no effect until the
+  next scan: *Library → Rescan Library*, `--rescan-library`, or "Rescan on
+  startup" (`kRescanOnStartupConfigKey`).
+- **A scan only compares the disk with the database.** It doesn't matter
+  whether a file was renamed before Mixxx started or while it was running. The
+  scan marks the old path missing, adds the new path, and then
+  `detectMovedTracks()` re-links it (section 5.5). A renamed file changes its
+  folder's listing hash, so the folder is always rescanned.
+- **Checksums are stored per location in the database**, not in memory. A
+  checksum computed before the rename is used by the next scan whether or not
+  Mixxx was restarted in between.
+
+Cases to know about:
+
+| Situation | What happens | Notes |
+|---|---|---|
+| File not loaded in any deck, renamed or moved, then rescan | **Re-linked** by checksum | Same as with Mixxx closed |
+| Track **loaded in a deck** (or still cached in memory) when its file is renamed, then rescan | The **database is re-linked correctly**. Playback continues on Linux and macOS, because the open file stays readable after a rename. But the in-memory `Track` object keeps the **old path** until it is unloaded and evicted from `GlobalTrackCache` | Pre-existing: today's file-name re-links have the same gap. See "Gap" below |
+| Same, on **Windows** | Windows usually refuses to rename or move a file that another program has open, and Mixxx keeps a loaded deck's file open. So the tagger or file manager reports an error | Not verified on Windows. Eject the deck first |
+| Rename happens **during a scan** | The file may be seen at neither path or at both | Neither: the next scan re-links it. Both: logged as a duplicate, and the *next* scan does **not** re-link it, because only files added in the current scan are candidates. Phase 3 step 3.1 ("pristine" tracks) covers this. In practice, wait for a running scan to finish |
+| Rename happens **while the background job (T3) is hashing that file** | Linux/macOS: the open file is hashed to the end and stored for the old location, which is correct because the content is the same. If the file is gone before it's opened, it's skipped and retried. Windows: the rename fails, as above | The size and modification-time check (5.4) catches files that change while being hashed |
+| File renamed **before its checksum was computed** (new file, or T3 hasn't reached it yet) | Not re-linked by checksum. Today's file-name + duration pass still applies | Same as with Mixxx closed. Running Mixxx for longer before renaming helps, because T3 has more time |
+| A scan runs **without** `--enable-audio-hashing` after the rename | Handled as today. That chance to re-link by checksum is lost, because the renamed file is no longer "new" at the next scan | See 5.10 |
+
+**Gap: a loaded track keeps its old path in memory.** A scan re-link currently
+only emits `tracksRelocated`. That signal updates the library views
+(`TrackDAO::slotDatabaseTracksRelocated()`) and external collections
+(`TrackCollectionManager::afterTracksRelocated()`). It does **not** update
+`Track` objects that are already in memory. Only the manual root-folder
+*Relink* does that, through `GlobalTrackCacheLocker().relocateCachedTracks()`
+(`trackcollection.cpp:222`). What this means for a track loaded in a deck:
+
+- No data is lost. Saving the track updates the database by id and never
+  writes the location (`TrackDAO::updateTrack()`).
+- But if "write metadata to file tags" is on, tag changes made in Mixxx
+  during that session are written to the old path, which fails
+  (`TrackCollectionManager::saveTrack()` then just marks the track as not in
+  sync). Anything else that uses the in-memory path is also out of date until
+  the track is unloaded.
+- **Fix (part of step 1.4):** after a scan that re-linked tracks, call
+  `GlobalTrackCacheLocker().relocateCachedTracks(&trackDao)` in the main
+  thread, as the manual *Relink* already does. It only relocates cached tracks
+  whose old path no longer exists (`GlobalTrackCache::relocateTracks()`), so
+  it's safe to call after every scan. This also fixes the same gap in today's
+  file-name re-links.
+
+**Recommendation for users:** renaming and moving files with Mixxx open is
+fine. For the best results, eject the tracks from the decks first, don't
+rename while a scan is running, and rescan afterwards.
+
+### 5.10 Opt-in: the `--enable-audio-hashing` command-line option
+
+**Decision:** the feature is only active when Mixxx is started with
+`--enable-audio-hashing`. Without this option, Mixxx behaves exactly like a
+build without the feature.
+
+| | Without the option (default) | With `--enable-audio-hashing` |
+|---|---|---|
+| Schema revision (5.3) | **Not applied.** The database stays at revision 40 | Applied on first start |
+| T1: hashing new files during a scan | Off | On |
+| T2: hashing after analysis | Off | On |
+| T3: background fill-in | Not started | Started |
+| Pass 1: re-linking by checksum | Off. Only today's file-name + duration pass runs | On |
+| Duplicate logging | Off | On |
+| Phase 2 preferences and UI | Hidden | Shown |
+
+**Implementation** (part of step 1.2, so that everything after it can check
+the option):
+
+- `src/util/cmdlineargs.h/.cpp`: add the option the same way as
+  `--enable-legacy-vumeter`, i.e. a `QCommandLineOption` with a translated
+  description for `--help`, a `bool m_enableAudioHashing`, and a getter
+  `getEnableAudioHashing()`.
+- Read it once at startup (`CmdlineArgs::Instance()`), for example in
+  `CoreServices`, and hand it to `TrackCollectionManager`, `LibraryScanner`,
+  `TrackDAO` and the analyzer. Don't read the global in many places, so that
+  tests can switch it per test case.
+- **Keep the schema change behind the option too.** `MixxxDb::initDatabaseSchema()`
+  already takes the target revision as a parameter. Pass 40 without the option
+  and 41 with it, in `CoreServices` (`coreservices.cpp:829`) and in
+  `preferences/upgrade.cpp:536`. Then a user who never passes the option never
+  gets the schema change, and section 13's revert risk only affects people who
+  opted in.
+- **A database that was opened with the option and then without it** is at
+  revision 41. A start without the option logs "newer and backwards compatible"
+  (`SchemaManager` already handles this) and leaves the new columns alone. When
+  today's re-link deletes an old location row, its checksum goes with it; the
+  new location gets one from T3 the next time the option is on. Nothing breaks
+  and nothing is ever wrongly matched.
+- **Log it.** At startup, log whether audio hashing is on, so bug reports show
+  it.
+
+**Consequences:**
+
+- Use the option on **every** start. Renames that a scan without the option
+  handles are handled as today, and the next scan with the option can't fix
+  them (see the last row of the table in 5.9), except through steps 3.1 or 2.6.
+- How to pass it: Linux, from a terminal or the `.desktop` file's `Exec=` line;
+  Windows, in the shortcut's target; macOS,
+  `open -a Mixxx --args --enable-audio-hashing`.
+- Whether the option stays required, or later becomes a preference that is on
+  by default, is for the maintainers to decide (section 10).
 
 ---
 
@@ -624,9 +753,9 @@ DJ setup first, and AI-written text in it must carry the AI disclaimer.
 | **Phase 1: no UI, always accept moves** | | | | **~3–5 weeks** | |
 | 1.0 | Fix the "taken over" re-link bug (2.5) | ~20 + ~60 | Low | 0.5–1 day | None worth noting |
 | 1.1 | Audio checksum component | ~600 + ~400 | Medium | 4–7 days | Crash or hang on malformed files |
-| 1.2 | Schema revision + DAO helpers | ~150 + ~120 | Low | 1–2 days | Revision number clash with CMRT |
+| 1.2 | Schema revision + DAO helpers + `--enable-audio-hashing` option | ~200 + ~140 | Low | 1.5–2.5 days | Revision number clash with CMRT |
 | 1.3 | Fill in checksums: T2 (analysis) and T3 (background) | ~480 + ~150 | Medium–High | 6–9 days | Disturbing playback on slow disks; thread shutdown |
-| 1.4 | Re-link by checksum at the end of a scan (T1 + pass 1) | ~250 + ~400 | Medium | 4–6 days (+2–3 for an end-to-end test) | Data loss if relocation or transactions go wrong |
+| 1.4 | Re-link by checksum at the end of a scan (T1 + pass 1), and update tracks loaded in decks | ~270 + ~450 | Medium | 4.5–6.5 days (+2–3 for an end-to-end test) | Data loss if relocation or transactions go wrong |
 | **Phase 2: UI** | | | | **~1–8 weeks** (by scope) | |
 | 2.1 | Preferences switches | ~150 | Low | 1–2 days | — |
 | 2.2 | Detailed scan summary (both UIs) | ~50 + translations | Low | 0.5–1 day | — |
@@ -705,10 +834,15 @@ re-linked automatically, and nothing in the UI changes except that the existing
   - `TrackDAO`: small helpers such as `setAudioDigest(locationId, digest, version)`,
     `hasMissingTracksWithAudioDigest()`, and the next batch of locations without
     a checksum.
-- **Effort:** 1–2 days. Low complexity, but schema changes get careful review.
-  The revision number has to be agreed with the CMRT work (41–43 are claimed).
+  - `src/util/cmdlineargs.h/.cpp`: the `--enable-audio-hashing` option, and
+    passing the schema revision (40 or 41) to `MixxxDb::initDatabaseSchema()`
+    depending on it (section 5.10).
+- **Effort:** 1.5–2.5 days. Low complexity, but schema changes get careful
+  review. The revision number has to be agreed with the CMRT work (41–43 are
+  claimed).
 - **Tests:** the migration from 40 and re-applying it
-  (`src/test/schemamanager_test.cpp`); storing and loading in `trackdao_test.cpp`.
+  (`src/test/schemamanager_test.cpp`); storing and loading in `trackdao_test.cpp`;
+  without the option the database stays at revision 40.
 - **Manual check:** a database upgraded by this build still opens in the
   previous Mixxx release.
 
@@ -727,8 +861,8 @@ re-linked automatically, and nothing in the UI changes except that the existing
   - checks size and modification time before and after hashing, to skip files
     that are still being copied;
   - pauses while a deck is playing, and is resumable;
-  - in phase 1 is configured only by built-in defaults (plus the optional
-    hidden config key).
+  - only runs when Mixxx was started with `--enable-audio-hashing`, and in
+    phase 1 is configured only by built-in defaults.
 
   Effort: 5–8 days, medium–high complexity (~400 lines). Threading, one
   database connection per thread, clean shutdown while hashing, and staying out
@@ -743,8 +877,12 @@ re-linked automatically, and nothing in the UI changes except that the existing
   - `src/library/scanner/libraryscanner.cpp`: T1 hashing in `cleanUpScan()`,
     outside the long transaction.
   - `src/library/dao/trackdao.cpp`: pass 1 in `detectMovedTracks()`, always
-    applied in phase 1.
+    applied in phase 1 when `--enable-audio-hashing` is given.
   - Log lines for re-links and duplicates.
+  - After a scan that re-linked tracks, call
+    `GlobalTrackCacheLocker().relocateCachedTracks()` in the main thread, so
+    tracks loaded in decks get their new path (section 5.9). This also applies
+    to today's file-name re-links, so it could be its own small PR.
   - `src/test/trackdao_test.cpp`.
 - **Effort:** 4–6 days, medium complexity. This is the code that can lose user
   data if it is wrong, so it deserves the most careful review. An end-to-end
@@ -756,7 +894,10 @@ re-linked automatically, and nothing in the UI changes except that the existing
   - no checksum → falls back to file name;
   - two identical candidates → deterministic choice;
   - version mismatch → no match;
-  - library root folder unavailable → no re-link.
+  - library root folder unavailable → no re-link;
+  - without `--enable-audio-hashing` → no hashing and no pass 1, exactly as today;
+  - a track held in memory (as if loaded in a deck) whose file is renamed →
+    after the rescan its `Track` object has the new path.
 
 ### 7.3 Phase 2: UI changes
 
@@ -766,7 +907,7 @@ UI), and summary messages exist in both.
 
 | Step | Change | Where (likely) | Notes |
 |---|---|---|---|
-| 2.1 | Preferences → Library: "Re-link renamed and moved files using an audio checksum"; "Compute checksums for all tracks in the background"; "Pause while a deck is playing" | `src/preferences/dialog/dlgpreflibrary.*` | Replaces the hidden config keys of phase 1 |
+| 2.1 | Preferences → Library: "Re-link renamed and moved files using an audio checksum"; "Compute checksums for all tracks in the background"; "Pause while a deck is playing" | `src/preferences/dialog/dlgpreflibrary.*` | Only shown when started with `--enable-audio-hashing` (5.10) |
 | 2.2 | Scan summary: "N tracks re-linked (M by audio checksum), K duplicates found" | `mixxxmainwindow.cpp:1273–1290`, `qmllibraryproxy.cpp:268–280`, `LibraryScanResultSummary` | New strings need translation |
 | 2.3 | Progress of the background job (e.g. next to the analysis progress in the sidebar) | Library sidebar / status area | Optional; the log covers phase 1 |
 | 2.4 | Option to **review re-links before they are applied**: a list of old → new paths with accept/reject | Scanner, plus a new dialog | Requires storing proposed re-links and applying them later, instead of inside the scan |
@@ -825,7 +966,8 @@ Two optional additions would raise coverage further:
 2. Prepare about 20 tracks across mp3, flac, m4a, ogg and wav. Set hotcues and
    loops, edit beatgrids, add the tracks to a playlist and a crate, and play
    some so they appear in history.
-3. Let checksums fill in (step 1.3), then close Mixxx.
+3. Start the test build with `--enable-audio-hashing` (and on every later
+   start). Let checksums fill in (step 1.3), then close Mixxx.
 4. With a real tagger (Picard, Kid3, MusicBee or Mp3tag), rename the files using
    a naming pattern, move them into new folders, edit tags and add large cover
    art. Also rename a folder with many files.
@@ -842,6 +984,16 @@ Two optional additions would raise coverage further:
 8. Run on a hard disk and a USB stick while playing a mix. Expect no dropouts,
    no slow deck loads, and the background job pausing while decks play.
 9. Open the upgraded database with the previous Mixxx release.
+10. **Renames while Mixxx is running** (section 5.9). With Mixxx open, load one
+    of the tracks into a deck and play it, and leave a few others unloaded.
+    Rename and move all of them with a tagger, then rescan. Expect: all
+    re-linked; playback of the loaded track continues (Linux and macOS); after
+    the rescan the loaded track shows its new path, and tag edits made in
+    Mixxx afterwards reach the renamed file. On Windows, expect the tagger to
+    refuse renaming the loaded file.
+11. **Without the option:** start the build without `--enable-audio-hashing` on
+    a copy of a revision-40 database. Expect: the database stays at revision
+    40, nothing is hashed, and renames behave exactly as in the release.
 
 ---
 
@@ -860,6 +1012,9 @@ Two optional additions would raise coverage further:
 | Stem files (`.stem.mp4`) | All streams in `mdat` are hashed. Fine. |
 | Mixxx writing tags itself ("write metadata to files") | Must not change checksums. Covered by a step 1.1 test. |
 | MP4 gapless and edit-list metadata | Open point (5.1, 10). |
+| Files renamed or moved while Mixxx is running | Re-linked at the next rescan, as if Mixxx had been closed. A track loaded in a deck gets its new path in memory too (step 1.4). Details in 5.9. |
+| Files renamed during a scan | May be seen at both paths and logged as a duplicate, and then not re-linked later (step 3.1 would cover it). Wait for a scan to finish. |
+| Mixxx started without `--enable-audio-hashing` | Exactly today's behaviour. Renames handled by such a run can't be re-linked by checksum later. |
 | Hashing rules need a fix later | Bump `audio_digest_version`. Present files are re-hashed by T3; missing files keep the old version and only match old-version checksums. Keep version bumps rare. |
 
 ---
@@ -871,8 +1026,8 @@ Two optional additions would raise coverage further:
 3. **Schema revision number** relative to the CMRT PRs (41–43), and which lands
    first.
 4. **Phase 1 behaviour:** is "always accept track moves" with no UI acceptable
-   for a first release? Should the background job be on by default, and is a
-   hidden config key wanted?
+   for a first release, given that the feature is opt-in through
+   `--enable-audio-hashing` (5.10)?
 5. **T2:** is computing the checksum in `AnalyzerThread` acceptable, or should
    it go in a separate worker?
 6. **MP4 timing:** do CoreAudio or Media Foundation use `elst` or `iTunSMPB`? If
@@ -882,15 +1037,20 @@ Two optional additions would raise coverage further:
 8. **Duplicates UI and merging:** shared with CMRT?
 9. **Candidate scope:** only files added in this scan, or also "pristine" older
    tracks (step 3.1)?
+10. **The command-line option:** is the name `--enable-audio-hashing` fine? Is
+    it OK to keep the schema revision behind it, i.e. to pass the revision to
+    `MixxxDb::initDatabaseSchema()` depending on the option? When, if ever,
+    should the option be dropped and the feature become a preference?
 
 ---
 
 ## 11. How to move this forward
 
 1. **Discuss before coding** (this is the human's part). Post a short design
-   summary on #16754 or the Mixxx Zulip, using sections 1, 3.1, 5.1–5.4, 5.8
-   and 6, and ask for decisions on section 10. Tag the people already involved:
-   the author of PR #14507, the library maintainers, and the CMRT mentor.
+   summary on #16754 or the Mixxx Zulip, using sections 1, 3.1, 5.1–5.4,
+   5.8–5.10 and 6, and ask for decisions on section 10. Tag the people
+   already involved: the author of PR #14507, the library maintainers, and the
+   CMRT mentor.
 2. **Report the bug in 2.5** after confirming it with the C++ regression test.
    Per AGENTS.md, issues must be opened by a human.
 3. **Find an implementer for the C++ parts**, or pair with one. The author of
@@ -1038,6 +1198,10 @@ not on a real Mixxx database.
 - **Re-links:** these are the same kind of change today's moved-track detection
   makes, so they are harmless.
 - **Anything else done while testing**, plus `mixxx.cfg`.
+- **Only with `--enable-audio-hashing`:** the feature's schema change, hashing
+  and re-links by checksum. Started without the option, the test build leaves
+  the database at revision 40 (section 5.10). So the rest of this section only
+  applies once the test build has been started with it.
 - **Tags in music files**, if "Synchronize library track metadata from/to file
   tags" is on. Turn it off for testing.
 
@@ -1153,7 +1317,12 @@ As of commit `c639375e5b`:
 | Scan summary incl. "moved track(s) detected" | `src/mixxxmainwindow.cpp:1273–1290`, `src/qml/qmllibraryproxy.cpp:268–280` |
 | Directory listing hash (SHA-256) | `src/library/scanner/recursivescandirectorytask.cpp:49` |
 | Cover art digest (SHA-256) | `src/util/imageutils.cpp:7` |
-| Manual root folder relink | `src/library/dao/directorydao.cpp:211` |
+| Manual root folder relink | `src/library/dao/directorydao.cpp:211`; updates in-memory tracks at `src/library/trackcollection.cpp:222` |
+| Relocating in-memory tracks | `src/track/globaltrackcache.cpp:315` (`relocateTracks`), `src/library/dao/trackdao.cpp:2294` (`relocateCachedTrack`) |
+| Scan re-link signals (no in-memory relocation) | `src/library/trackcollectionmanager.cpp:131–150`, `:593` (`afterTracksRelocated`) |
+| Command-line options (pattern: `--enable-legacy-vumeter`) | `src/util/cmdlineargs.cpp:244`, `:472`; `src/util/cmdlineargs.h` |
+| Schema init with a target revision | `src/database/mixxxdb.cpp:74`; called at `src/coreservices.cpp:829`, `src/preferences/upgrade.cpp:536` |
+| Rescan on startup / `--rescan-library` | `src/coreservices.cpp:679`, `src/library/library_prefs.cpp:16` |
 | Analyzer worker loop | `src/analyzer/analyzerthread.cpp:90` |
 | MP3: first frame always skipped (comment / code) | `src/sources/soundsourcemp3.cpp:265–273` / `:312–345`; commit `e7236a46cd` (PR #11168) |
 | AAC fixed decoder delay | `src/sources/soundsourceffmpeg.cpp:46` |
