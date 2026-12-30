@@ -476,6 +476,38 @@ still exist?" is already answered by the scan: a track that wasn't found has
 | several missing tracks | Re-link the best match (longest common path suffix, then lowest id); the others stay missing |
 | a missing track whose library folder is currently unavailable (unplugged drive, network share) | **Do not re-link**: the file isn't moved, the drive is just absent |
 
+#### Examples: what a scan does in each case
+
+**Before** is what the library knows: each track's stored checksum and path.
+**On disk at the next scan** is what the scan finds. Checksums are shortened
+(`0abcd`, `def12`, `9f3e1`); equal values mean byte-identical audio, whatever
+the tags. "Data" means everything Mixxx keeps for a track: cues, beatgrid,
+loops, rating, play count, playlist, crate and history entries.
+
+A track is always identified by its path. The checksum is only used to find a
+missing track's new path. Two files with the same checksum never share data:
+each is its own track.
+
+| # | Case | Before | On disk at the next scan | Today | With this plan |
+|---|---|---|---|---|---|
+| 1 | Unchanged | `0abcd /a/track1.mp3` | `0abcd /a/track1.mp3` | Nothing changes | Nothing changes |
+| 2 | Re-tagged in place | `0abcd /a/track1.mp3` | `0abcd /a/track1.mp3` (new tags) | Same track. New tags are picked up per the sync settings (5.7) | Same as today. The checksum doesn't change, because tags are excluded |
+| 3 | Moved, same name | `0abcd /a/track1.mp3` | `0abcd /b/track1.mp3` | Re-linked by file name and length: the path is updated, data kept | Re-linked by checksum: the path is updated, data kept |
+| 4 | Renamed | `0abcd /a/track1.mp3` | `0abcd /a/track2.mp3` | `/a/track2.mp3` is added as a new track without data. The old track goes to *Missing Tracks* with its data | **Re-linked**: the path is updated, data kept |
+| 5 | Moved, renamed and re-tagged | `0abcd /a/track1.mp3` | `0abcd /b/Artist - Title.mp3` (new tags) | Like 4 | **Re-linked**, like 4 |
+| 6 | Copied | `def12 /a/track1.mp3` | `def12 /a/track1.mp3`<br>`def12 /b/track2.mp3` | `/b/track2.mp3` is added as a new track without data | Same as today, and logged as a **duplicate**. The two tracks don't share data. Nothing is merged (5.6) |
+| 7 | Copied, then the original deleted, with a scan in between | `def12 /a/track1.mp3` | Scan 1: `def12 /a/track1.mp3`<br>`def12 /b/track1.mp3`<br>Scan 2: `def12 /b/track1.mp3` | Scan 1: like 6. Scan 2: `/a/track1.mp3` goes to *Missing Tracks* and is not re-linked, because `/b/track1.mp3` was not added in this scan | Same as today, plus a duplicate logged in scan 1. Step 3.1 ("pristine" tracks) would re-link it in scan 2. With no scan in between, it's a move (3 or 4) |
+| 8 | Deleted | `0abcd /a/track1.mp3` | (nothing) | *Missing Tracks*, data kept | Same as today |
+| 9 | Audio changed in place (mp3gain, re-encode, trim) | `0abcd /a/track1.mp3` | `9f3e1 /a/track1.mp3` | Same path, so same track, data kept. Cues may no longer fit the audio | Same as today. The stored checksum `0abcd` is now **stale** and isn't refreshed (step 3.3 would do that), so a later rename of this file isn't re-linked by checksum |
+| 10 | Audio changed and moved, same name | `0abcd /a/track1.mp3` | `9f3e1 /b/track1.mp3` | Re-linked by file name and length, if the length is still within 1 s | No checksum match, so today's rule applies: same as today |
+| 11 | Audio changed and renamed | `0abcd /a/track1.mp3` | `9f3e1 /a/track2.mp3` | Like 4: new track, old one missing | Same as today. Never a wrong match |
+| 12 | No checksum stored yet (the background fill-in, T3, hasn't reached it), renamed | `----- /a/track1.mp3` | `0abcd /a/track2.mp3` | Like 4 | Same as today. A move with the same name is still re-linked by file name (3) |
+| 13 | Two copies, both missing, one comes back | `def12 /a/x/track1.mp3`<br>`def12 /a/y/track1.mp3` | `def12 /b/x/track1.mp3` | Both match the new file. Whichever missing track is processed last ends up with it, and the other track's library row is **deleted**, orphaning its data (bug 2.5) | The best match (`x/track1.mp3`, the longest common path ending, then the lowest id) is re-linked. The other stays in *Missing Tracks* with its data. Needs step 1.0 |
+| 14 | Two copies, both moved | `def12 /a/x/track1.mp3`<br>`def12 /a/y/track1.mp3` | `def12 /b/x/track1.mp3`<br>`def12 /b/y/track1.mp3` | Each is re-linked to the file with the longest common path ending, as long as the file names didn't change | Each is re-linked, paired by the longest common path ending, also if the files were renamed. Each file is used only once |
+| 15 | Moved and also copied | `0abcd /a/x/track1.mp3` | `0abcd /b/x/track1.mp3`<br>`0abcd /c/track1.mp3` | Re-linked to the best path match. The other file is a new track without data | Same choice. The other file is a new track without data, logged as a **duplicate** |
+| 16 | Library folder unavailable (drive unplugged), and the same audio added in another library folder | `0abcd /media/usb/track1.mp3` | `0abcd /music/track1.mp3` (USB drive absent) | Re-linked by file name and length: the USB track moves to `/music/track1.mp3` | **Not re-linked**: `/music/track1.mp3` is a new track without data. The USB track keeps its data and is found again when the drive is back |
+| 17 | Two files swap names | `0abcd /a/track1.mp3`<br>`def12 /a/track2.mp3` | `def12 /a/track1.mp3`<br>`0abcd /a/track2.mp3` | Nothing is missing, so nothing is re-linked. Each path keeps its old track, so the data now belongs to the **other file's audio** | Same as today, and **not detected**: stored checksums aren't compared with the files again, so both are now stale |
+
 Changes to `LibraryScanner::cleanUpScan()` and `TrackDAO::detectMovedTracks()`:
 
 ```text
@@ -1045,6 +1077,15 @@ Two optional additions would raise coverage further:
     it OK to keep the schema revision behind it, i.e. to pass the revision to
     `MixxxDb::initDatabaseSchema()` depending on the option? When, if ever,
     should the option be dropped and the feature become a preference?
+11. **One track, several files:** should files with identical audio share one
+    track's data (cues, beatgrid, playlist, crate and history entries) instead
+    of each being a separate track? Today `library.location` points at exactly
+    one `track_locations` row, so a track has exactly one path (2.1). Sharing
+    would need a many-to-one link (e.g. `track_locations.track_id`) and
+    decisions about which copy plays, which copy's tags are shown, and what
+    happens when only one copy is deleted. That changes how Mixxx identifies a
+    track, which this plan avoids (4). Related to merging duplicates (step 2.7)
+    and to CMRT's grouping of identical masterings.
 
 ---
 
