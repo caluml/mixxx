@@ -1993,71 +1993,91 @@ bool TrackDAO::detectMovedTracks(
                 << "->"
                 << newTrackLocation;
 
-        TrackId oldTrackId(oldTrackQuery.value(oldTrackIdColumn));
-        DEBUG_ASSERT(oldTrackId.isValid());
-        DbId oldTrackLocationId(oldTrackQuery.value(oldLocationIdColumn));
-        DEBUG_ASSERT(oldTrackLocationId.isValid());
+        if (relocateMissingTrack(
+                    TrackId(oldTrackQuery.value(oldTrackIdColumn)),
+                    DbId(oldTrackQuery.value(oldLocationIdColumn)),
+                    oldTrackLocation,
+                    newTrackId,
+                    newTrackLocationId,
+                    newTrackLocation,
+                    pRelocatedTracks)) {
+            usedNewTrackLocationIds.insert(newTrackLocationId);
+        }
+    }
+    return true;
+}
 
-        // The queries ensure that the following assertions are always true (fs_deleted=0/1)!
-        DEBUG_ASSERT(oldTrackId != newTrackId);
-        DEBUG_ASSERT(oldTrackLocationId != newTrackLocationId);
+bool TrackDAO::relocateMissingTrack(
+        TrackId oldTrackId,
+        DbId oldTrackLocationId,
+        const QString& oldTrackLocation,
+        TrackId newTrackId,
+        DbId newTrackLocationId,
+        const QString& newTrackLocation,
+        QList<RelocatedTrack>* pRelocatedTracks) const {
+    DEBUG_ASSERT(oldTrackId.isValid());
+    DEBUG_ASSERT(oldTrackLocationId.isValid());
+    DEBUG_ASSERT(newTrackId.isValid());
+    DEBUG_ASSERT(newTrackLocationId.isValid());
 
-        auto missingTrackRef = TrackRef::fromFilePath(
-                oldTrackLocation,
-                std::move(oldTrackId));
-        auto addedTrackRef = TrackRef::fromFilePath(
-                newTrackLocation,
-                std::move(newTrackId));
-        auto relocatedTrack = RelocatedTrack(
+    // The queries ensure that the following assertions are always true (fs_deleted=0/1)!
+    DEBUG_ASSERT(oldTrackId != newTrackId);
+    DEBUG_ASSERT(oldTrackLocationId != newTrackLocationId);
+
+    auto missingTrackRef = TrackRef::fromFilePath(
+            oldTrackLocation,
+            std::move(oldTrackId));
+    auto addedTrackRef = TrackRef::fromFilePath(
+            newTrackLocation,
+            std::move(newTrackId));
+    auto relocatedTrack = RelocatedTrack(
             std::move(missingTrackRef),
             std::move(addedTrackRef));
 
-        // The library scanner will have added a new row to the Library
-        // table which corresponds to the track in the new location. We need
-        // to remove that so we don't end up with two rows in the library
-        // table for the same track.
-        {
-            QSqlQuery query(m_database);
-            query.prepare("DELETE FROM library WHERE id=:newid");
-            query.bindValue(":newid", relocatedTrack.deletedTrackId().toVariant());
-            if (!query.exec()) {
-                LOG_FAILED_QUERY(query);
-                // Last chance to skip this entry, i.e. nothing has been
-                // deleted or updated yet!
-                DEBUG_ASSERT(!"Failed query");
-                continue;
-            }
+    // The library scanner will have added a new row to the Library
+    // table which corresponds to the track in the new location. We need
+    // to remove that so we don't end up with two rows in the library
+    // table for the same track.
+    {
+        QSqlQuery query(m_database);
+        query.prepare("DELETE FROM library WHERE id=:newid");
+        query.bindValue(":newid", relocatedTrack.deletedTrackId().toVariant());
+        if (!query.exec()) {
+            LOG_FAILED_QUERY(query);
+            // Last chance to skip this entry, i.e. nothing has been
+            // deleted or updated yet!
+            DEBUG_ASSERT(!"Failed query");
+            return false;
         }
-        usedNewTrackLocationIds.insert(newTrackLocationId);
+    }
 
-        // Update the location foreign key for the existing row in the
-        // library table to point to the correct row in the track_locations
-        // table.
-        {
-            QSqlQuery query(m_database);
-            query.prepare("UPDATE library SET location=:newloc WHERE id=:oldid");
-            query.bindValue(":newloc", newTrackLocationId.toVariant());
-            query.bindValue(":oldid", relocatedTrack.updatedTrackRef().getId().toVariant());
-            if (!query.exec()) {
-                LOG_FAILED_QUERY(query);
-                DEBUG_ASSERT(!"Failed query");
-            }
+    // Update the location foreign key for the existing row in the
+    // library table to point to the correct row in the track_locations
+    // table.
+    {
+        QSqlQuery query(m_database);
+        query.prepare("UPDATE library SET location=:newloc WHERE id=:oldid");
+        query.bindValue(":newloc", newTrackLocationId.toVariant());
+        query.bindValue(":oldid", relocatedTrack.updatedTrackRef().getId().toVariant());
+        if (!query.exec()) {
+            LOG_FAILED_QUERY(query);
+            DEBUG_ASSERT(!"Failed query");
         }
+    }
 
-        // Remove old, orphaned row from track_locations table
-        {
-            QSqlQuery query(m_database);
-            query.prepare("DELETE FROM track_locations WHERE id=:id");
-            query.bindValue(":id", oldTrackLocationId.toVariant());
-            if (!query.exec()) {
-                LOG_FAILED_QUERY(query);
-                DEBUG_ASSERT(!"Failed query");
-            }
+    // Remove old, orphaned row from track_locations table
+    {
+        QSqlQuery query(m_database);
+        query.prepare("DELETE FROM track_locations WHERE id=:id");
+        query.bindValue(":id", oldTrackLocationId.toVariant());
+        if (!query.exec()) {
+            LOG_FAILED_QUERY(query);
+            DEBUG_ASSERT(!"Failed query");
         }
+    }
 
-        if (pRelocatedTracks) {
-            pRelocatedTracks->append(std::move(relocatedTrack));
-        }
+    if (pRelocatedTracks) {
+        pRelocatedTracks->append(std::move(relocatedTrack));
     }
     return true;
 }

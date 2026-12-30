@@ -177,6 +177,15 @@ class TrackDAO : public QObject, public virtual DAO, public virtual GlobalTrackC
 
     QString findLastTimeAddedToHistory(TrackId trackId) const;
 
+    bool relocateMissingTrack(
+            TrackId oldTrackId,
+            DbId oldTrackLocationId,
+            const QString& oldTrackLocation,
+            TrackId newTrackId,
+            DbId newTrackLocationId,
+            const QString& newTrackLocation,
+            QList<RelocatedTrack>* pRelocatedTracks) const;
+
     QList<TrackId> resolveTrackIds(
             const QStringList& pathList,
             ResolveTrackIdFlags flags = ResolveTrackIdFlag::ResolveOnly);
