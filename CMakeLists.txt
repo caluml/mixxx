@@ -1681,6 +1681,7 @@ add_library(
   src/soundio/soundmanager.cpp
   src/soundio/soundmanagerconfig.cpp
   src/soundio/soundmanagerutil.cpp
+  src/sources/audiodigest.cpp
   src/sources/audiosource.cpp
   src/sources/audiosourcestereoproxy.cpp
   src/sources/metadatasource.cpp
@@ -3068,6 +3069,7 @@ if(BUILD_TESTING)
     src/test/analyserwaveformtest.cpp
     src/test/analyzerkey_test.cpp
     src/test/analyzersilence_test.cpp
+    src/test/audiodigest_test.cpp
     src/test/audiotaperpot_test.cpp
     src/test/autodjprocessor_test.cpp
     src/test/basetrackcache_test.cpp

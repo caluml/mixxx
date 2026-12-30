@@ -291,9 +291,13 @@ the checksum. The reason is [explained below](#why-mixxxs-mp3-decoder-drops-the-
 | ogg (Vorbis, FLAC, Speex), opus | Ogg | Every **packet** except the comment packet, each prefixed with its length | Page headers: tag writers re-paginate and renumber pages, which changes the bytes of *every* following page. Vorbis comment and `OpusTags` packets. |
 | wav (incl. RF64/BW64) | RIFF | `fmt ` and `data` chunk payloads | `LIST/INFO`, `id3 `, `bext`, … and chunk order |
 | aiff, aifc | IFF | `COMM` and `SSND` chunk payloads | `ID3 `, `NAME`, `AUTH`, `ANNO`, … and chunk order |
-| caf | CAF | `desc` and `data` chunks | `info` and the rest |
-| wma | ASF | Data Object (the audio packets) | Header Object (where the tags are) |
+| caf | CAF | `desc`, `kuki` (decoder config), `pakt` (priming/remainder frames) and `data` chunks | `info` and the rest |
+| wma | ASF | Stream Properties Objects (codec config) from the Header Object, and the Data Object (the audio packets) | The rest of the Header Object (where the tags are) |
 | mod, it, s3m, stm, xm, okt | Tracker module | Whole file | Nothing (there is no separate tag area, and Mixxx does not write tags to these) |
+
+Each hashed part is fed to MD5 as a tagged, length-prefixed section, so the
+input is unambiguous; Ogg is hashed per logical stream. The exact version-1
+rules are documented in `src/sources/audiodigest.h` (step 1.1).
 
 Files that are unknown, unreadable or corrupt get **no checksum** and keep
 today's behaviour.
