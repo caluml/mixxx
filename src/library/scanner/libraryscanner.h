@@ -101,6 +101,7 @@ class LibraryScanner : public QThread {
 
     void cleanUpScan();
     void computeAudioDigestsOfAddedTracks();
+    void computeAudioDigestsOfExistingTracks();
 
     mixxx::DbConnectionPoolPtr m_pDbConnectionPool;
 

@@ -18,6 +18,7 @@
 #include "library/dao/cuedao.h"
 #include "library/dao/libraryhashdao.h"
 #include "library/dao/playlistdao.h"
+#include "library/dao/settingsdao.h"
 #include "library/dao/trackschema.h"
 #include "library/library_prefs.h"
 #include "library/queryutil.h"
@@ -2383,6 +2384,47 @@ bool TrackDAO::hasMissingTracksWithAudioDigest(int version) const {
         return false;
     }
     return query.next();
+}
+
+namespace {
+const QString kAudioDigestVersionOfExistingTracksSetting =
+        QStringLiteral("mixxx.audio_digest.existing_tracks_version");
+const QString kLastCompleteAudioDigestScanTimeSetting =
+        QStringLiteral("mixxx.audio_digest.last_complete_scan_at");
+} // namespace
+
+int TrackDAO::getAudioDigestVersionOfExistingTracks() const {
+    return SettingsDAO(m_database)
+            .getValue(kAudioDigestVersionOfExistingTracksSetting, QStringLiteral("0"))
+            .toInt();
+}
+
+QDateTime TrackDAO::getLastCompleteAudioDigestScanTime() const {
+    return QDateTime::fromString(
+            SettingsDAO(m_database).getValue(kLastCompleteAudioDigestScanTimeSetting),
+            Qt::ISODate);
+}
+
+bool TrackDAO::setAudioDigestVersionOfExistingTracks(int version) const {
+    const SettingsDAO settings(m_database);
+    return settings.setValue(kAudioDigestVersionOfExistingTracksSetting, version) &&
+            settings.setValue(kLastCompleteAudioDigestScanTimeSetting,
+                    QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+}
+
+int TrackDAO::countTrackLocationsWithoutAudioDigest(int version) const {
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM track_locations "
+            "INNER JOIN library ON library.location=track_locations.id "
+            "WHERE fs_deleted=0 AND (audio_digest_version IS NULL "
+            "OR audio_digest_version<:version)"));
+    query.bindValue(":version", version);
+    if (!query.exec() || !query.next()) {
+        LOG_FAILED_QUERY(query);
+        return 0;
+    }
+    return query.value(0).toInt();
 }
 
 QList<TrackDAO::TrackLocationWithoutAudioDigest>

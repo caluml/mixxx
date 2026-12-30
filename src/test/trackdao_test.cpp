@@ -172,6 +172,7 @@ TEST_F(TrackDAOTest, audioDigestHelpers) {
     const QByteArray digest = QByteArray::fromHex("00112233445566778899aabbccddeeff");
 
     EXPECT_FALSE(trackDAO.getAudioDigest(idA));
+    EXPECT_EQ(2, trackDAO.countTrackLocationsWithoutAudioDigest(kVersion));
     auto pending = trackDAO.getTrackLocationsWithoutAudioDigest(kVersion, 10);
     ASSERT_EQ(2, pending.size());
     EXPECT_EQ(idA, pending[0].locationId);
@@ -200,6 +201,18 @@ TEST_F(TrackDAOTest, audioDigestHelpers) {
 
     EXPECT_TRUE(trackDAO.getTrackLocationsWithoutAudioDigest(kVersion, 10).isEmpty());
     EXPECT_EQ(2, trackDAO.getTrackLocationsWithoutAudioDigest(kVersion + 1, 10).size());
+    EXPECT_EQ(0, trackDAO.countTrackLocationsWithoutAudioDigest(kVersion));
+    EXPECT_EQ(2, trackDAO.countTrackLocationsWithoutAudioDigest(kVersion + 1));
+
+    EXPECT_EQ(0, trackDAO.getAudioDigestVersionOfExistingTracks());
+    EXPECT_FALSE(trackDAO.getLastCompleteAudioDigestScanTime().isValid());
+    const QDateTime beforeSet = QDateTime::currentDateTimeUtc().addSecs(-1);
+    EXPECT_TRUE(trackDAO.setAudioDigestVersionOfExistingTracks(kVersion));
+    EXPECT_EQ(kVersion, trackDAO.getAudioDigestVersionOfExistingTracks());
+    const QDateTime completedAt = trackDAO.getLastCompleteAudioDigestScanTime();
+    ASSERT_TRUE(completedAt.isValid());
+    EXPECT_LE(beforeSet, completedAt);
+    EXPECT_LE(completedAt, QDateTime::currentDateTimeUtc());
 
     EXPECT_FALSE(trackDAO.hasMissingTracksWithAudioDigest(kVersion));
     EXPECT_TRUE(trackDAO.setAudioDigest(idMissing, QByteArray(), kVersion));

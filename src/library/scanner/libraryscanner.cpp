@@ -438,6 +438,10 @@ void LibraryScanner::cleanUpScan() {
     if (!coverArtTracksChanged.isEmpty()) {
         emit tracksChanged(coverArtTracksChanged);
     }
+
+    if (enableAudioHashing) {
+        computeAudioDigestsOfExistingTracks();
+    }
 }
 
 // > AI-generated code — start. Written by an AI agent (Claude); review before reuse.
@@ -478,6 +482,65 @@ void LibraryScanner::computeAudioDigestsOfAddedTracks() {
     }
     kLogger.info() << "Computed audio digests of" << computed << "added tracks in"
                    << timer.elapsed().formatMillisWithUnit();
+}
+// > AI-generated code — end.
+
+// > AI-generated code — start. Written by an AI agent (Claude); review before reuse.
+void LibraryScanner::computeAudioDigestsOfExistingTracks() {
+    // Last step of the scan, so that canceling it keeps everything else the
+    // scan did. Tracks still without a digest are hashed by the next scan.
+    const int total = m_trackDao.countTrackLocationsWithoutAudioDigest(
+            mixxx::kAudioDigestVersion);
+    if (total > 0) {
+        kLogger.info() << "Computing audio digests of" << total
+                       << "tracks that have none yet";
+        m_pProgressDlg->addQueuedTasks(total);
+    }
+    PerformanceTimer timer;
+    timer.start();
+    QSqlDatabase dbConnection = mixxx::DbConnectionPooled(m_pDbConnectionPool);
+    constexpr int kBatchSize = 100;
+    int computed = 0;
+    while (true) {
+        const auto locations = m_trackDao.getTrackLocationsWithoutAudioDigest(
+                mixxx::kAudioDigestVersion, kBatchSize);
+        if (locations.isEmpty()) {
+            break;
+        }
+        ScopedTransaction transaction(dbConnection);
+        for (const auto& location : locations) {
+            if (m_scannerGlobal->shouldCancel()) {
+                transaction.commit();
+                kLogger.info() << "Computing audio digests canceled after"
+                               << computed << "of" << total << "tracks";
+                return;
+            }
+            emit progressHashing(location.location);
+            const auto digest = mixxx::computeAudioDigest(location.location);
+            // Stop on failure: the next batch would select the same location
+            // again.
+            if (!m_trackDao.setAudioDigest(location.locationId,
+                        digest.value_or(QByteArray()),
+                        mixxx::kAudioDigestVersion)) {
+                transaction.commit();
+                kLogger.warning() << "Failed to store the audio digest of"
+                                  << location.location;
+                return;
+            }
+            ++computed;
+        }
+        transaction.commit();
+        kLogger.info() << "Computed audio digests of" << computed << "of"
+                       << total << "tracks";
+    }
+    if (computed > 0) {
+        kLogger.info() << "Computed audio digests of" << computed
+                       << "existing tracks in"
+                       << timer.elapsed().formatMillisWithUnit();
+    }
+    if (!m_trackDao.setAudioDigestVersionOfExistingTracks(mixxx::kAudioDigestVersion)) {
+        kLogger.warning() << "Failed to store that all tracks have an audio digest";
+    }
 }
 // > AI-generated code — end.
 

@@ -2,6 +2,7 @@
 
 #include <gtest/gtest_prod.h>
 
+#include <QDateTime>
 #include <QList>
 #include <QObject>
 #include <QSet>
@@ -117,6 +118,16 @@ class TrackDAO : public QObject, public virtual DAO, public virtual GlobalTrackC
     QList<TrackLocationWithoutAudioDigest> getTrackLocationsWithoutAudioDigest(
             const QStringList& locations,
             int version) const;
+    int countTrackLocationsWithoutAudioDigest(int version) const;
+
+    /// The audio digest version with which every track present at the time
+    /// was hashed by a completed scan, or 0. Stored in the database, not in
+    /// mixxx.cfg, so that a new or restored database gets hashed again.
+    int getAudioDigestVersionOfExistingTracks() const;
+    /// When the version above was last set, in UTC. Invalid if never.
+    QDateTime getLastCompleteAudioDigestScanTime() const;
+    /// Also sets the time to now.
+    bool setAudioDigestVersionOfExistingTracks(int version) const;
     // > AI-generated text — end.
 
     /// Update the play counter properties according to the corresponding

@@ -51,6 +51,7 @@
 #include "qml/qmlsoundmanagerproxy.h"
 #endif
 #include "soundio/soundmanager.h"
+#include "sources/audiodigest.h"
 #include "sources/soundsourceproxy.h"
 #include "util/clipboard.h"
 #include "util/db/dbconnectionpooled.h"
@@ -698,6 +699,19 @@ void CoreServices::initialize() {
             QSet<QString>(supportedFileSuffixes.begin(), supportedFileSuffixes.end());
 
     rescan = rescan || (prev_plugins != curr_plugins);
+    // > AI-generated code — start. Written by an AI agent (Claude); review before reuse.
+    if (m_cmdlineArgs.getEnableAudioHashing()) {
+        const TrackDAO& trackDao = m_pTrackCollectionManager->internalCollection()->getTrackDAO();
+        if (trackDao.getAudioDigestVersionOfExistingTracks() < mixxx::kAudioDigestVersion) {
+            qInfo() << "Not every track has an audio digest yet: scanning the "
+                       "library to compute them";
+            rescan = true;
+        } else {
+            qInfo() << "Every track had an audio digest after the scan that completed at"
+                    << trackDao.getLastCompleteAudioDigestScanTime().toString(Qt::ISODate);
+        }
+    }
+    // > AI-generated code — end.
     pConfig->set(ConfigKey("[Library]", "SupportedFileExtensions"),
             supportedFileSuffixes.join(","));
 
